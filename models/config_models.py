@@ -126,28 +126,6 @@ class StorageSettings(BaseModel):
     retry_run_deletions_interval_minutes: int = Field(default=15, ge=1, description="run 删除兜底重投任务（retry_stale_run_deletions）的扫描间隔（分钟）")
 
 
-class RefdbSettings(BaseModel):
-    """参考数据库（HMDB / KEGG）配置：独立的 MariaDB 库 + 服务器上的数据目录
-
-    整段可省略（全部有默认值）。库和表由导入工具在导入时自动创建（tools/refdb_sync.py）。
-    """
-    model_config = ConfigDict(extra="forbid")
-    db_name: str = Field(
-        default="kawaru_refdb",
-        pattern=r"^[A-Za-z0-9_]{1,64}$",
-        description="参考库库名：与业务库同实例、同账号，库名必须不同",
-    )
-    data_root: str | None = Field(
-        default="/app/data/refdb",
-        description=(
-            "参考数据根目录（容器内路径），其下为 <数据集>-<版本>/ 目录；默认值即 compose 的只读挂载点。"
-            "设为 null 则关闭（相关接口返回 503，部署时的同步跳过）"
-        ),
-    )
-    pool_size: int = Field(default=5, ge=1, description="应用内参考库连接池大小")
-    max_overflow: int = Field(default=10, ge=0, description="应用内参考库连接池最大溢出数")
-
-
 class OSSSettings(BaseModel):
     """OSS配置模型"""
     model_config = ConfigDict(extra="forbid")
@@ -361,11 +339,3 @@ class Config(BaseModel):
     admin_info: AdminInfo
     sample_info: SampleInfoSettings
     cors: CORSSettings
-    refdb: RefdbSettings = Field(default_factory=RefdbSettings)
-
-    @model_validator(mode="after")
-    def _validate_refdb_name(self) -> "Config":
-        """参考库导入会整表重建，绝不能指向业务库"""
-        if self.refdb.db_name == self.database.db_name:
-            raise ValueError("refdb.db_name must differ from database.db_name")
-        return self

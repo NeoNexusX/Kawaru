@@ -27,8 +27,9 @@ env
 data
 kawaru_logs
 test_temp
-# 参考库本地样例数据（HMDB 的 XML 全量 6.5 GB），镜像里不要；服务器上经 data/refdb 挂载
+# Local datasets and independent checkout
 dbexample
+kawaru-refdb
 
 # 本地凭证 / 配置（绝不能进镜像）
 .env
@@ -43,3 +44,4 @@ dbexample
 # 文档与 CI 自身
 docs
 .github
+docker/nginx
