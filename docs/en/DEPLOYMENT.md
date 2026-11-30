@@ -1,6 +1,6 @@
 # Deployment Guide (dev / prod)
 
-After pushing to `dev` / `main`, CD automatically: **Build image → Push to ACR → SSH to server and sync the compose file → Backup database (prod) → Start base services → Run migrate container upgrade → `up -d --wait` application containers → retag the local `dev-latest` / `latest` image and prune images older than 7 days**. On deployment failure, CD dumps the status and log tails of all 6 services (including migrate) — no manual SSH log digging needed.
+After pushing to `dev` / `main`, CD builds and pushes the image, syncs Compose and the RefDB proxy rule to the corresponding server, backs up the production database, starts base services, runs migrations, and starts the application containers. It then retags the local `dev-latest` / `latest` image and prunes images older than 7 days. On failure, CD dumps service status and recent logs.
 
 > **Images live in Alibaba Cloud ACR (Hong Kong), not GHCR**: the private repository is `crpi-y6a776c9l4k3agmh.cn-hongkong.personal.cr.aliyuncs.com/kawaru/kawaru`. Use the public domain on GitHub runners and on the dev server (Hangzhou); on the prod server (Hong Kong) use the `-vpc` intranet domain. Docker authenticates per domain, so log in with the same domain you pull from. ACR Personal Edition rejects OCI attestation manifests, so the workflows pin `provenance: false` + `sbom: false`.
 
@@ -68,6 +68,7 @@ Container configuration must use Compose service addresses: `database.host=maria
 ├── .env                    # Environment variables, contains CONFIG_PATH
 ├── ${ENV_NAME}-config.yaml # Application config
 ├── docker-compose.${ENV_NAME}.yml  # Auto-synced by CD
+├── nginx/refdb.conf        # Auto-synced by CD
 └── data/
     ├── mariadb/
     ├── redis/
@@ -81,6 +82,14 @@ Container configuration must use Compose service addresses: `database.host=maria
 After this, every push to `dev` / `main` pulls the new image and recreates the corresponding application containers. Database, Redis, and log data remain on the host; business files remain in OSS.
 
 The server `.env` must cover both Compose and application startup: `DATABASE_PASSWORD`, `REDIS_PASSWORD`, `SECRET_KEY`, `SMTP_PASSWORD`, `CONFIG_PATH`, `REGION_PATH`, `LOG_DIR`, `LOG_LEVEL`, OSS credentials, FC invocation tokens, and `FC_CALLBACK_TOKEN`. `APP_IMAGE` is deliberately not stored in `.env`: CD injects the commit-specific image through the SSH environment, which takes precedence over `.env`. Before running Compose manually you must `export APP_IMAGE` as shown in section 5 — otherwise the `${APP_IMAGE:?}` check aborts immediately instead of silently using a wrong image.
+
+### RefDB public route
+
+The [Nginx location](../../docker/nginx/refdb.conf) lives in the Kawaru repository. Dev CD copies it to `/opt/kawaru-dev/nginx/refdb.conf`. Prod CD copies it to `/opt/kawaru-prod/nginx/refdb.conf`.
+
+If Nginx serves the existing HTTPS site on the same host, add the matching `include` directive inside the site's `server` block. On the test server, use `include /opt/kawaru-dev/nginx/refdb.conf;`. In production, use `include /opt/kawaru-prod/nginx/refdb.conf;`. Run `sudo nginx -t && sudo nginx -s reload` after configuring the include or updating the rule.
+
+This rule forwards `/refdb/kegg` to `http://127.0.0.1:8010/kegg`. RefDB queries are public. The proxy clears incoming `Authorization` and `Cookie` headers for this path. The [RefDB repository](https://github.com/NeoNexusX/kawaru-refdb) deploys the service from `dev` on the test server and `main` in production.
 
 | Content | Container Path | Host Path |
 |---------|---------------|-----------|
@@ -99,9 +108,10 @@ Application containers do not mount a business-file directory. Uploaded ZIPs, ex
 The service is OSS-only. Complete this checklist before the first deployment:
 
 - In `{dev,prod}-config.yaml`, set the OSS `region_id`, `bucket_name`, the object roots (`oss_zip_storage_root`, `oss_origin_storage_root`, `oss_processed_storage_root`), and the `ehpc:` section (image, vSwitch, security group, callbacks, resource tiers).
+- Set `oss_cdn_domain` (including `https://`) to the CDN for that environment's bucket. Raw downloads and Zarr reads share this domain, and both endpoints return 503 when it is missing. The CDN needs private-bucket origin fetch, access to `origin/` and `processed/`, the `response-content-disposition` parameter kept on origin requests, and Range origin fetch. On upgrade, remove the retired `oss_download_sts_token_expire_minutes` and `oss_zarr_cdn_domain` keys from `oss:`; config validation rejects them.
 - Upgrading a pre-E-HPC deployment: remove the retired `fc_*` keys from the `oss:` section. The config model rejects unknown keys, so leftovers fail app/worker startup (the pydantic error names each offending key).
 - In `.env`, set `OSS_ACCESS_KEY_ID`, `OSS_ACCESS_KEY_SECRET`, `OSS_ROLE_ARN`, and `FC_CALLBACK_TOKEN`; private registries also need `ACR_PULL_USERNAME` / `ACR_PULL_PASSWORD`.
-- Grant the long-lived OSS identity only the permissions the backend needs (including assuming the configured role and managing/tagging its objects). Configure the RAM role so the application can issue the generated path-scoped upload/download STS policies to clients and job-scoped STS credentials to E-HPC containers.
+- Grant the long-lived OSS identity only the permissions the backend needs (including assuming the configured role and managing/tagging its objects). Configure the RAM role so the application can issue path-scoped upload STS credentials to clients and job-scoped STS credentials to E-HPC containers.
 - Configure the OSS upload event to invoke the extraction FC function. Uploaded keys use `{oss_zip_storage_root}/{file_verify_code}/{file_id}.zip`; FC must parse `file_id` from the file name, write imZML/ibd below `{oss_origin_storage_root}/{file_verify_code}/{file_id}/`, and call `/callback/oss_upload_callback` with `file_id` and the same `FC_CALLBACK_TOKEN` in `X-FC-Token`.
 - Extraction is the only remaining FC compute function; algorithm, raw-convert, clustering, and preview run as E-HPC containers. Containers must also call their matching `/callback/*` route with `X-FC-Token`. Preview `feature` mode uses `/callback/umap_callback`, `tic` mode uses `/callback/tic_callback`, and `image_path` must be the preview directory key ending in `/` (e.g. `images/{public_id}/`), not a full object key. The callback URL must be reachable from the containers, and app/worker containers must have outbound access to OSS, STS, and the E-HPC API (the app process issues STS credentials directly).
 - Configure an OSS lifecycle rule to remove abandoned objects that never receive the `persistent=true` tag. Do not expire tagged source/extracted objects with that rule.
@@ -116,7 +126,7 @@ Default object placement is controlled by configuration rather than host directo
 | Clustering result | Written back into the run's Zarr; no second output directory |
 | TIC/UMAP preview | `images/{public_id}/` directory (the FC callback supplies this directory key ending in `/`; TIC writes `preview.jpg`, UMAP writes `preview.jpg`/`preview_2.jpg`/`preview_3.jpg`) |
 
-> A healthy `/docs` endpoint only proves that the API and its backing services started. Before production traffic, run one end-to-end smoke test: preflight → STS upload → extraction callback → RAW signed download. Also verify one relay download and one processing callback if those features are enabled for clients.
+> A healthy `/docs` endpoint only proves that the API and its backing services started. Before production traffic, test preflight, STS upload, the extraction callback, and a raw file download through the CDN. Also verify one relay download and one processing callback if those features are enabled for clients.
 
 ---
 
