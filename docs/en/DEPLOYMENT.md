@@ -1,6 +1,6 @@
 # Deployment Guide (dev / prod)
 
-After pushing to `dev` / `main`, CD automatically: **Build image → Push to ACR → SSH to server and sync the compose file → Backup database (prod) → Start base services → Run migrate container upgrade → `up -d --wait` application containers → retag the local `dev-latest` / `latest` image and prune images older than 7 days**. On deployment failure, CD dumps the status and log tails of all 6 services (including migrate) — no manual SSH log digging needed.
+After pushing to `dev` / `main`, CD builds and pushes the image, syncs Compose and the RefDB proxy rule to the corresponding server, backs up the production database, starts base services, runs migrations, and starts the application containers. It then retags the local `dev-latest` / `latest` image and prunes images older than 7 days. On failure, CD dumps service status and recent logs.
 
 > **Images live in Alibaba Cloud ACR (Hong Kong), not GHCR**: the private repository is `crpi-y6a776c9l4k3agmh.cn-hongkong.personal.cr.aliyuncs.com/kawaru/kawaru`. Use the public domain on GitHub runners and on the dev server (Hangzhou); on the prod server (Hong Kong) use the `-vpc` intranet domain. Docker authenticates per domain, so log in with the same domain you pull from. ACR Personal Edition rejects OCI attestation manifests, so the workflows pin `provenance: false` + `sbom: false`.
 
@@ -68,6 +68,7 @@ Container configuration must use Compose service addresses: `database.host=maria
 ├── .env                    # Environment variables, contains CONFIG_PATH
 ├── ${ENV_NAME}-config.yaml # Application config
 ├── docker-compose.${ENV_NAME}.yml  # Auto-synced by CD
+├── nginx/refdb.conf        # Auto-synced by CD
 └── data/
     ├── mariadb/
     ├── redis/
@@ -81,6 +82,14 @@ Container configuration must use Compose service addresses: `database.host=maria
 After this, every push to `dev` / `main` pulls the new image and recreates the corresponding application containers. Database, Redis, and log data remain on the host; business files remain in OSS.
 
 The server `.env` must cover both Compose and application startup: `DATABASE_PASSWORD`, `REDIS_PASSWORD`, `SECRET_KEY`, `SMTP_PASSWORD`, `CONFIG_PATH`, `REGION_PATH`, `LOG_DIR`, `LOG_LEVEL`, OSS credentials, FC invocation tokens, and `FC_CALLBACK_TOKEN`. `APP_IMAGE` is deliberately not stored in `.env`: CD injects the commit-specific image through the SSH environment, which takes precedence over `.env`. Before running Compose manually you must `export APP_IMAGE` as shown in section 5 — otherwise the `${APP_IMAGE:?}` check aborts immediately instead of silently using a wrong image.
+
+### RefDB public route
+
+The [Nginx location](../../docker/nginx/refdb.conf) lives in the Kawaru repository. Dev CD copies it to `/opt/kawaru-dev/nginx/refdb.conf`. Prod CD copies it to `/opt/kawaru-prod/nginx/refdb.conf`.
+
+If Nginx serves the existing HTTPS site on the same host, add the matching `include` directive inside the site's `server` block. On the test server, use `include /opt/kawaru-dev/nginx/refdb.conf;`. In production, use `include /opt/kawaru-prod/nginx/refdb.conf;`. Run `sudo nginx -t && sudo nginx -s reload` after configuring the include or updating the rule.
+
+This rule forwards `/refdb/kegg` to `http://127.0.0.1:8010/kegg`. RefDB queries are public. The proxy clears incoming `Authorization` and `Cookie` headers for this path. The [RefDB repository](https://github.com/NeoNexusX/kawaru-refdb) deploys the service from `dev` on the test server and `main` in production.
 
 | Content | Container Path | Host Path |
 |---------|---------------|-----------|

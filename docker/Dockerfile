@@ -1,3 +1,5 @@
+# syntax=docker/dockerfile:1.19
+
 FROM python:3.12.9-bookworm AS builder
 
 WORKDIR /app
@@ -25,7 +27,13 @@ RUN apt-get update && \
     useradd -u 1000 --create-home --shell /bin/bash appuser
 
 COPY --from=builder /install /usr/local
-COPY . .
+COPY --exclude=README.md \
+     --exclude=README_zh.md \
+     --exclude=migrations/README.md \
+     --exclude=.env_example \
+     --exclude=config_example.yaml \
+     --exclude=secrets.example.yaml \
+     . .
 
 RUN mkdir -p kawaru_logs && chown -R appuser:appuser /app
 
