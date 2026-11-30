@@ -8,7 +8,7 @@
 #   .env                     ← 人准备：所有环境变量（compose 自动读取：变量替换 + env_file）
 #   dev-config.yaml          ← 人准备：应用配置（挂载进容器，可外部改）
 #   data/{mariadb,redis,logs/{app,worker,beat}}   ← 数据库、Redis、日志落盘；业务文件在 OSS
-#   data/hmdb/<版本>/{hmdb.sqlite,metabolites/}    ← HMDB 数据（人工拷贝；部署时 migrate 自动同步索引进库，app 只读读 XML）
+#   data/refdb/<数据集>-<版本>/                     ← 参考数据 HMDB / KEGG（人工拷贝；部署时 migrate 自动建库建表并导入，app 只读读文件）
 #
 # 常用命令（在 /opt/kawaru-dev 下）：
 #   docker compose -f docker-compose.dev.yml -p kawaru-dev pull
@@ -55,10 +55,11 @@ services:
     env_file: [ .env ]
     volumes:
       - ./dev-config.yaml:/app/config/dev-config.yaml:ro
-      - ./data/hmdb:/app/data/hmdb:ro                      # HMDB 数据（只读）：表结构升级后同步最新版本索引
-    # 先升级表结构（失败照旧中止部署）；再把 data/hmdb 下最新版本同步进库（tools/hmdb_import.py --sync）。
-    # 同步失败只打印提示、不阻塞部署，库内 HMDB 数据保持不变；括号不能省，否则表结构升级失败也会被 echo 吞掉
-    command: ["sh", "-c", "python -m database.migration upgrade && (python -m tools.hmdb_import --sync || echo 'HMDB 同步失败，已跳过：不阻塞部署，库内数据保持不变')"]
+      - ./data/refdb:/app/data/refdb:ro                    # 参考数据（只读）：表结构升级后同步进参考库
+    # 先升级业务库表结构（失败照旧中止部署）；再同步参考库（tools/refdb_sync.py：自动建库建表，把 data/refdb 下
+    # 各数据集最新的 <数据集>-<版本>/ 导入并原子切换，版本与表结构都没变就跳过）。
+    # 同步失败只打印提示、不阻塞部署，参考库保持原样；括号不能省，否则表结构升级失败也会被 echo 吞掉
+    command: ["sh", "-c", "python -m database.migration upgrade && (python -m tools.refdb_sync || echo '参考库同步失败，已跳过：不阻塞部署，参考库保持原样')"]
 
   app:
     image: ${APP_IMAGE:?set APP_IMAGE in .env}
@@ -71,7 +72,7 @@ services:
     volumes:
       - ./dev-config.yaml:/app/config/dev-config.yaml:ro   # 配置挂载，可外部改
       - ./data/logs/app:/app/kawaru_logs                   # 落盘：app 日志（按服务拆分）
-      - ./data/hmdb:/app/data/hmdb:ro                      # HMDB 代谢物 XML（只读）：对应配置 storage.hmdb_xml_root
+      - ./data/refdb:/app/data/refdb:ro                    # 参考数据（只读）：HMDB 的 XML、KEGG 的通路图，对应配置 refdb.data_root
     ports:
       - "8000:8000"
     healthcheck:

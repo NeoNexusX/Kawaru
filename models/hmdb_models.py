@@ -1,21 +1,20 @@
 #########################
-# HMDB Models - HMDB 代谢物索引库
-# 两张表（与 SI 注释库 annotation_entry 相互独立、互不引用）：
-#   - hmdb_release     当前导入的数据版本（恒为单行）；version 同时是磁盘上的版本目录名
+# HMDB Models - HMDB 代谢物索引（参考库 kawaru_refdb 中的两张表）
+#   - hmdb_release     当前导入的数据版本（恒为单行），附表结构指纹
 #   - hmdb_metabolite  accession → XML 相对路径（rel_path 相对版本目录，与 hmdb.sqlite 完全一致）
 # 说明：
-#   - 数据来自离线构建的 hmdb.sqlite（meta + metabolite），由 tools/hmdb_import.py 单事务全量替换导入
-#   - XML 正文不入库，放在后端服务器本地磁盘：{storage.hmdb_xml_root}/{version}/{rel_path}
-#   - 下方校验函数由导入工具（入库前）与查询服务（拼路径前）共用：version / rel_path 会拼进
-#     文件系统路径，两道校验保证任何一段都越不出根目录
+#   - 表在参考库里，由 tools/refdb_sync.py 导入时自动建库建表并原子切换，不归 Alembic 管（见 models/refdb_base.py）
+#   - 与 SI 注释库 annotation_entry（业务库）相互独立、互不引用
+#   - XML 正文不入库，在服务器本地磁盘：{refdb.data_root}/hmdb-{version}/{rel_path}
 #########################
 from __future__ import annotations
 
 import re
 from datetime import datetime
 
-from sqlmodel import Field, SQLModel
+from sqlmodel import Field
 
+from models.refdb_base import REL_PATH_MAX_LENGTH, RefdbModel
 from tools.time_tools import utc_time
 
 # 库内 accession：HMDB + 7 位数字（HMDB 4.0 起的现行格式）
@@ -24,11 +23,6 @@ ACCESSION_RE = re.compile(r"HMDB[0-9]{7}")
 # 带 ^$ 锚点：FastAPI 路径参数校验按"搜索"语义匹配，不加锚点会放行带前后缀的输入
 ACCESSION_INPUT_PATTERN = r"^[Hh][Mm][Dd][Bb]([0-9]{5}|[0-9]{7})$"
 _ACCESSION_INPUT_RE = re.compile(ACCESSION_INPUT_PATTERN)
-# 版本号即目录名：单段、只含安全字符、首字符为字母数字（天然排除 "." 与 ".."），长度与列宽一致
-VERSION_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,31}")
-# rel_path 字符白名单（多段相对路径，段内只含字母数字与 . _ -）
-_REL_PATH_CHARS_RE = re.compile(r"[A-Za-z0-9._/-]+")
-REL_PATH_MAX_LENGTH = 255
 
 
 def normalize_accession(raw: str) -> str | None:
@@ -43,45 +37,25 @@ def normalize_accession(raw: str) -> str | None:
     return f"HMDB{match.group(1).zfill(7)}"
 
 
-def is_safe_version(version: str) -> bool:
-    """version 能否安全地作为一段目录名。"""
-    return VERSION_RE.fullmatch(version) is not None
-
-
-def is_safe_rel_path(rel_path: str, accession: str | None = None) -> bool:
-    """rel_path 能否安全地拼到版本目录下：相对路径、无空段 / . / ..、字符白名单、不超列宽。
-
-    给了 accession 时还要求文件名恰为 {accession}.xml（防止索引错位指到别的条目）。
-    """
-    if not rel_path or len(rel_path) > REL_PATH_MAX_LENGTH:
-        return False
-    if _REL_PATH_CHARS_RE.fullmatch(rel_path) is None:
-        return False
-    parts = rel_path.split("/")
-    # 开头的 "/"（绝对路径）与 "//" 都会切出空段
-    if any(part in ("", ".", "..") for part in parts):
-        return False
-    return accession is None or parts[-1] == f"{accession}.xml"
-
-
-class HmdbReleaseInDB(SQLModel, table=True):
+class HmdbReleaseInDB(RefdbModel, table=True):
     """当前导入的 HMDB 数据版本（表名 hmdb_release，恒为单行）
 
     - 字段对应 hmdb.sqlite 的 meta 表（dataset / version / metabolite_count / built_at）
-    - version 与索引在同一事务里整体切换：接口按库里的 version 拼目录，
-      换版本只需"拷新版本目录 + 重新导入"，不改配置、不重启
+    - 与索引在同一次原子切换里生效：接口按库里的 version 拼目录，换版本只需"放新目录 + 同步"
+    - schema_hash 是导入时的表结构指纹：代码改了表结构，下次同步会自动重建
     """
 
     __tablename__ = "hmdb_release"  # type: ignore
 
-    version: str = Field(primary_key=True, max_length=32, description="数据版本 = 版本目录名（如 2021-10-24）")
+    version: str = Field(primary_key=True, max_length=32, description="数据版本（目录 hmdb-<version>）")
     dataset: str = Field(max_length=64, description="数据集名（hmdb_metabolites）")
     metabolite_count: int = Field(description="代谢物条数（导入时与 hmdb_metabolite 实际行数核对一致）")
     built_at: datetime | None = Field(default=None, description="hmdb.sqlite 构建时间（meta.built_at，转 UTC）")
-    imported_at: datetime = Field(default_factory=utc_time, description="导入本库的时间（UTC）")
+    schema_hash: str = Field(max_length=64, description="导入时的表结构指纹（sha256）")
+    imported_at: datetime = Field(default_factory=utc_time, description="导入时间（UTC）")
 
 
-class HmdbMetaboliteInDB(SQLModel, table=True):
+class HmdbMetaboliteInDB(RefdbModel, table=True):
     """HMDB 代谢物索引（表名 hmdb_metabolite）：accession → XML 相对路径
 
     - accession 作主键：按 ID 取 XML 走聚簇索引一次命中，不需要二级索引

@@ -29,8 +29,6 @@ def test_baseline_ddl_matches_registered_metadata() -> None:
             "datacollection",
             "experiment_process_run",
             "fileindb",
-            "hmdb_metabolite",
-            "hmdb_release",
             "origin_imzml",
             "userfilelink",
             "userindb",

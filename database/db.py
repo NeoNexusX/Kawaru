@@ -43,6 +43,12 @@ def _build_database_url(config, db_password: str) -> URL:
     )
 
 
+def build_database_url(database: str | None = None) -> URL:
+    """业务库连接 URL；传 database 时换成同一实例上的另一个库（参考库 / mysql 系统库复用同一套账号）"""
+    url = _build_database_url(get_config(), _check_database_env())
+    return url.set(database=database) if database else url
+
+
 def get_async_engine(standalone: bool = False): #TODO celery可以和主进程分开
     """
     加载异步引擎

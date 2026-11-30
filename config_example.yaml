@@ -85,11 +85,6 @@ storage:
   stale_deletion_timeout_minutes: 30         # 删除行停留超过该时长（分钟）才算「卡住」，才允许重投（避免和正在跑的 worker 抢）
   retry_file_deletions_interval_minutes: 15  # 文件删除重投任务 retry_stale_file_deletions 的扫描间隔（分钟）
   retry_run_deletions_interval_minutes: 15   # run 删除重投任务 retry_stale_run_deletions 的扫描间隔（分钟）
-  # HMDB 代谢物数据根目录（容器内路径；宿主机 ./data/hmdb 由 compose 只读挂载到这里）。
-  # 其下按版本分目录：<root>/2021-10-24/{hmdb.sqlite, metabolites/000/HMDB0000001.xml, ...}；
-  # 部署时 migrate 自动把最新版本目录同步进库（tools/hmdb_import.py --sync），换版本不用改这里。
-  # 默认值就是 /app/data/hmdb，一般不用写；设为 null 关闭 /hmdb 接口（返回 503）
-  hmdb_xml_root: /app/data/hmdb
 
 oss:
   # dev：按你的真实 dev OSS/FC 资源填写（access key 等凭证放 .env）
@@ -238,3 +233,14 @@ sample_info:
   max_polarity_length: 128
   max_ionisation_source_length: 128
   max_analyzer_length: 128
+
+# 参考数据库（HMDB / KEGG）：整段可省略，下面都是默认值。
+# - 独立的 MariaDB 库（与 database 同实例、同账号，库名必须不同），不归 Alembic 管
+# - 部署时 migrate 容器运行 tools/refdb_sync.py：自动建库、按当前代码建表，把 data_root 下各数据集
+#   最新的 <数据集>-<版本>/ 目录导入（版本和表结构都没变就跳过），换版本只需把新目录放进去
+# - 数据目录：宿主机 ./data/refdb 由 compose 只读挂载到 data_root，如 hmdb-2021-10-24/、kegg-2026-11-18/
+refdb:
+  db_name: kawaru_refdb
+  data_root: /app/data/refdb
+  pool_size: 5
+  max_overflow: 10

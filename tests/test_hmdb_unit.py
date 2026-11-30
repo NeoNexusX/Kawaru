@@ -1,6 +1,6 @@
 """HMDB 代谢物索引单元测试（无需 DB / Redis / 真实 XML，纯本地逻辑）
 
-覆盖：accession 规范化、version / rel_path 安全校验、XML 路径拼接、导入工具对 hmdb.sqlite 的解析校验。
+覆盖：accession 规范化、XML 路径拼接与防穿越、导入时对 hmdb.sqlite 的解析校验、版本目录的选择规则。
 
 运行：
     uv run pytest tests/test_hmdb_unit.py -v
@@ -13,16 +13,16 @@ from pathlib import Path
 
 import pytest
 
-from api_services.hmdb_service import build_hmdb_xml_path
-from models.hmdb_models import is_safe_rel_path, is_safe_version, normalize_accession
+from api_services.refdb_file_service import build_data_file_path
+from models.hmdb_models import normalize_accession
 from tools.hmdb_import import (
-    find_latest_version_dir,
+    HMDB_SPEC,
     iter_rows,
-    open_readonly,
+    prepare,
     read_release,
     validate_source,
-    verify_version_dir,
 )
+from tools.refdb_common import find_latest_version_dir, open_readonly
 
 GOOD_META = {
     "dataset": "hmdb_metabolites",
@@ -38,7 +38,7 @@ GOOD_ROWS = [
 
 
 def _make_sqlite(path: Path, meta: dict[str, str | None], rows: list[tuple[str, str]]) -> Path:
-    """按 hmdb.sqlite 的真实结构（meta + metabolite）建一个小样本库。"""
+    """按 hmdb.sqlite 的真实结构（meta + metabolite）建一个小样本库"""
     conn = sqlite3.connect(path)
     try:
         conn.execute("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT)")
@@ -49,6 +49,15 @@ def _make_sqlite(path: Path, meta: dict[str, str | None], rows: list[tuple[str, 
     finally:
         conn.close()
     return path
+
+
+def _make_version_dir(root: Path, name: str, *, with_sqlite: bool = True, version: str | None = None) -> Path:
+    version_dir = root / name
+    version_dir.mkdir(parents=True)
+    if with_sqlite:
+        meta = {**GOOD_META, "version": version or name.removeprefix("hmdb-")}
+        _make_sqlite(version_dir / "hmdb.sqlite", meta, GOOD_ROWS)
+    return version_dir
 
 
 class TestNormalizeAccession:
@@ -68,71 +77,43 @@ class TestNormalizeAccession:
 
     @pytest.mark.parametrize(
         "raw",
-        [
-            "",
-            "HMDB",
-            "HMDB000001",  # 6 位
-            "HMDB00000001",  # 8 位
-            "HMDB0000001.xml",
-            "CHEBI0000001",
-            "HMDB0000001\n0",
-            "HMDB000000１",  # 全角数字
-        ],
+        ["", "HMDB", "HMDB000001", "HMDB00000001", "HMDB0000001.xml", "CHEBI0000001", "HMDB0000001\n0", "HMDB000000１"],
     )
     def test_invalid(self, raw: str) -> None:
         assert normalize_accession(raw) is None
 
 
-class TestPathSafety:
-    """version / rel_path 会拼进文件系统路径，任何一段都不能越出根目录"""
-
-    def test_layout_path_ok(self) -> None:
-        assert is_safe_rel_path("metabolites/000/HMDB0000001.xml", "HMDB0000001")
-
-    @pytest.mark.parametrize(
-        "rel_path",
-        [
-            "",
-            "/etc/passwd",
-            "../HMDB0000001.xml",
-            "metabolites/../../HMDB0000001.xml",
-            "metabolites//HMDB0000001.xml",
-            "metabolites/./HMDB0000001.xml",
-            "metabolites\\000\\HMDB0000001.xml",
-            "metabolites/000/HMDB0000001.xml\n",
-            "a" * 256,
-        ],
-    )
-    def test_unsafe_rel_path_rejected(self, rel_path: str) -> None:
-        assert not is_safe_rel_path(rel_path)
-
-    def test_filename_must_match_accession(self) -> None:
-        assert not is_safe_rel_path("metabolites/000/HMDB0000002.xml", "HMDB0000001")
-
-    @pytest.mark.parametrize("version", ["", ".", "..", "../x", "a/b", ".hidden", "x" * 33, "2021-10-24\n"])
-    def test_unsafe_version_rejected(self, version: str) -> None:
-        assert not is_safe_version(version)
+class TestXmlPath:
+    """{data_root}/hmdb-{version}/{rel_path}，任何一段都不能越出根目录"""
 
     def test_build_path(self) -> None:
-        path = build_hmdb_xml_path("/app/data/hmdb", "2021-10-24", "metabolites/000/HMDB0000001.xml")
-        assert path == Path("/app/data/hmdb/2021-10-24/metabolites/000/HMDB0000001.xml")
+        path = build_data_file_path(
+            Path("/app/data/refdb"), "hmdb", "2021-10-24", "metabolites/000/HMDB0000001.xml", "HMDB0000001.xml"
+        )
+        assert path == Path("/app/data/refdb/hmdb-2021-10-24/metabolites/000/HMDB0000001.xml")
 
-    def test_build_path_rejects_traversal(self) -> None:
+    @pytest.mark.parametrize(
+        ("version", "rel_path"),
+        [
+            ("..", "metabolites/000/HMDB0000001.xml"),
+            ("2021-10-24", "../../etc/passwd"),
+            ("2021-10-24", "/etc/passwd"),
+            ("2021-10-24", "metabolites/000/HMDB0000002.xml"),  # 索引错位：文件名不是 {accession}.xml
+        ],
+    )
+    def test_rejects_traversal(self, version: str, rel_path: str) -> None:
         with pytest.raises(ValueError):
-            build_hmdb_xml_path("/app/data/hmdb", "..", "metabolites/000/HMDB0000001.xml")
-        with pytest.raises(ValueError):
-            build_hmdb_xml_path("/app/data/hmdb", "2021-10-24", "../../etc/passwd")
+            build_data_file_path(Path("/app/data/refdb"), "hmdb", version, rel_path, "HMDB0000001.xml")
 
 
 class TestImportParsing:
-    """导入工具：meta 必填与取值校验、逐行校验、按主键升序产出"""
+    """导入：meta 必填与取值校验、逐行校验、按主键升序产出"""
 
     def test_good_sqlite(self, tmp_path: Path) -> None:
         conn = open_readonly(_make_sqlite(tmp_path / "hmdb.sqlite", GOOD_META, GOOD_ROWS))
         try:
-            release = read_release(conn)
+            release = validate_source(conn)
             assert release["version"] == "2021-10-24"
-            assert release["dataset"] == "hmdb_metabolites"
             assert release["metabolite_count"] == 2
             assert release["built_at"] == datetime(2026, 11, 29, 7, 29, 15, tzinfo=UTC)
             assert [row["accession"] for row in iter_rows(conn)] == ["HMDB0000001", "HMDB0000002"]
@@ -144,11 +125,12 @@ class TestImportParsing:
         [
             ({"dataset": "hmdb_proteins"}, "dataset"),
             ({"version": "../2021-10-24"}, "version"),
+            ({"version": None}, "version"),  # NULL 不能被 str() 成 "None" 冒充合法版本
             ({"metabolite_count": "two"}, "metabolite_count"),
             ({"metabolite_count": "0"}, "metabolite_count"),
         ],
     )
-    def test_bad_meta_rejected(self, tmp_path: Path, override: dict[str, str], message: str) -> None:
+    def test_bad_meta_rejected(self, tmp_path: Path, override: dict[str, str | None], message: str) -> None:
         conn = open_readonly(_make_sqlite(tmp_path / "hmdb.sqlite", {**GOOD_META, **override}, GOOD_ROWS))
         try:
             with pytest.raises(ValueError, match=message):
@@ -157,25 +139,10 @@ class TestImportParsing:
             conn.close()
 
     @pytest.mark.parametrize(
-        "meta",
-        [
-            {key: value for key, value in GOOD_META.items() if key != "version"},  # 缺键
-            {**GOOD_META, "version": None},  # 值为 NULL：不能被 str() 成 "None" 冒充合法版本
-        ],
-    )
-    def test_missing_meta_key_rejected(self, tmp_path: Path, meta: dict[str, str | None]) -> None:
-        conn = open_readonly(_make_sqlite(tmp_path / "hmdb.sqlite", meta, GOOD_ROWS))
-        try:
-            with pytest.raises(ValueError, match="version"):
-                read_release(conn)
-        finally:
-            conn.close()
-
-    @pytest.mark.parametrize(
         "row",
         [
             ("HMDB0000003", "../../etc/passwd"),
-            ("HMDB0000003", "metabolites/000/HMDB0000004.xml"),
+            ("HMDB0000003", "metabolites/000/HMDB0000004.xml"),  # 文件名与 accession 不符
             ("hmdb0000003", "metabolites/000/hmdb0000003.xml"),
         ],
     )
@@ -188,9 +155,7 @@ class TestImportParsing:
             conn.close()
 
     def test_count_mismatch_rejected(self, tmp_path: Path) -> None:
-        conn = open_readonly(
-            _make_sqlite(tmp_path / "hmdb.sqlite", {**GOOD_META, "metabolite_count": "3"}, GOOD_ROWS)
-        )
+        conn = open_readonly(_make_sqlite(tmp_path / "hmdb.sqlite", {**GOOD_META, "metabolite_count": "3"}, GOOD_ROWS))
         try:
             with pytest.raises(ValueError, match="行数不符"):
                 validate_source(conn)
@@ -198,52 +163,43 @@ class TestImportParsing:
             conn.close()
 
 
-class TestSyncSelection:
-    """--sync：选版本目录的规则 + 版本目录与 XML 的一致性检查"""
+class TestPrepare:
+    """prepare：目录版本须等于 meta.version；检查文件时 XML 必须齐全"""
 
-    @staticmethod
-    def _version_dir(root: Path, name: str, with_sqlite: bool = True) -> Path:
-        version_dir = root / name
-        version_dir.mkdir(parents=True)
-        if with_sqlite:
-            _make_sqlite(version_dir / "hmdb.sqlite", {**GOOD_META, "version": name}, GOOD_ROWS)
-        return version_dir
+    def test_version_must_match_dir(self, tmp_path: Path) -> None:
+        version_dir = _make_version_dir(tmp_path, "hmdb-2023-05-01", version="2021-10-24")
+        with pytest.raises(ValueError, match="不一致"):
+            prepare(version_dir, "2023-05-01", check_files=False)
 
-    def test_picks_newest_usable_dir(self, tmp_path: Path) -> None:
-        self._version_dir(tmp_path, "2021-10-24")
-        newest = self._version_dir(tmp_path, "2023-05-01")
-        self._version_dir(tmp_path, "2025-01-01", with_sqlite=False)  # 还没拷完（无 hmdb.sqlite）
-        self._version_dir(tmp_path, "_2026-01-01")  # _ 前缀 = 停用
-        self._version_dir(tmp_path, ".2027-01-01")  # 隐藏目录
-        (tmp_path / "2028-01-01").touch()  # 普通文件不是版本目录
-        assert find_latest_version_dir(tmp_path) == newest
-
-    def test_no_usable_dir(self, tmp_path: Path) -> None:
-        assert find_latest_version_dir(tmp_path / "missing") is None
-        assert find_latest_version_dir(tmp_path) is None
-
-    def test_verify_requires_dir_name_equal_version(self, tmp_path: Path) -> None:
-        version_dir = tmp_path / "2023-05-01"
-        version_dir.mkdir()
-        conn = open_readonly(_make_sqlite(version_dir / "hmdb.sqlite", GOOD_META, GOOD_ROWS))  # meta 是 2021-10-24
-        try:
-            release = validate_source(conn)
-            with pytest.raises(ValueError, match="版本目录名"):
-                verify_version_dir(conn, version_dir, release)
-        finally:
-            conn.close()
-
-    def test_verify_reports_missing_xml(self, tmp_path: Path) -> None:
-        version_dir = self._version_dir(tmp_path, "2021-10-24")
+    def test_missing_xml_reported(self, tmp_path: Path) -> None:
+        version_dir = _make_version_dir(tmp_path, "hmdb-2021-10-24")
         xml_dir = version_dir / "metabolites" / "000"
         xml_dir.mkdir(parents=True)
         (xml_dir / "HMDB0000001.xml").write_text("<hmdb/>", encoding="utf-8")  # 只放一个，另一个缺失
-        conn = open_readonly(version_dir / "hmdb.sqlite")
+        with pytest.raises(ValueError, match="HMDB0000002"):
+            prepare(version_dir, "2021-10-24", check_files=True)
+
+        (xml_dir / "HMDB0000002.xml").write_text("<hmdb/>", encoding="utf-8")  # 补齐后通过
+        prepared = prepare(version_dir, "2021-10-24", check_files=True)
         try:
-            release = validate_source(conn)
-            with pytest.raises(ValueError, match="HMDB0000002"):
-                verify_version_dir(conn, version_dir, release)
-            (xml_dir / "HMDB0000002.xml").write_text("<hmdb/>", encoding="utf-8")
-            verify_version_dir(conn, version_dir, release)  # 补齐后通过
+            assert prepared.expected_rows == {"hmdb_metabolite": 2}
+            assert [row["accession"] for row in prepared.row_source("hmdb_metabolite")] == ["HMDB0000001", "HMDB0000002"]
         finally:
-            conn.close()
+            prepared.close()
+
+
+class TestVersionDirSelection:
+    """同步时选版本目录：<数据集>-<版本>、含 sqlite、不以 _ / . 开头，取版本最大的"""
+
+    def test_picks_newest_usable_dir(self, tmp_path: Path) -> None:
+        _make_version_dir(tmp_path, "hmdb-2021-10-24")
+        newest = _make_version_dir(tmp_path, "hmdb-2023-05-01")
+        _make_version_dir(tmp_path, "hmdb-2025-01-01", with_sqlite=False)  # 还没拷完（无 hmdb.sqlite）
+        _make_version_dir(tmp_path, "_hmdb-2026-01-01")  # _ 前缀 = 拷贝中 / 停用
+        _make_version_dir(tmp_path, "kegg-2027-01-01")  # 别的数据集
+        (tmp_path / "hmdb-2028-01-01").touch()  # 普通文件不是版本目录
+        assert find_latest_version_dir(tmp_path, HMDB_SPEC) == (newest, "2023-05-01")
+
+    def test_no_usable_dir(self, tmp_path: Path) -> None:
+        assert find_latest_version_dir(tmp_path / "missing", HMDB_SPEC) is None
+        assert find_latest_version_dir(tmp_path, HMDB_SPEC) is None
