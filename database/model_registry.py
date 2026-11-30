@@ -10,6 +10,7 @@ MODEL_MODULES = (
     "models.processing_models",
     "models.collection_models",
     "models.annotation_models",
+    "models.hmdb_models",
 )
 
 

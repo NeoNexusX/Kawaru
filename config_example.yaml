@@ -85,6 +85,11 @@ storage:
   stale_deletion_timeout_minutes: 30         # 删除行停留超过该时长（分钟）才算「卡住」，才允许重投（避免和正在跑的 worker 抢）
   retry_file_deletions_interval_minutes: 15  # 文件删除重投任务 retry_stale_file_deletions 的扫描间隔（分钟）
   retry_run_deletions_interval_minutes: 15   # run 删除重投任务 retry_stale_run_deletions 的扫描间隔（分钟）
+  # HMDB 代谢物数据根目录（容器内路径；宿主机 ./data/hmdb 由 compose 只读挂载到这里）。
+  # 其下按版本分目录：<root>/2021-10-24/{hmdb.sqlite, metabolites/000/HMDB0000001.xml, ...}；
+  # 部署时 migrate 自动把最新版本目录同步进库（tools/hmdb_import.py --sync），换版本不用改这里。
+  # 默认值就是 /app/data/hmdb，一般不用写；设为 null 关闭 /hmdb 接口（返回 503）
+  hmdb_xml_root: /app/data/hmdb
 
 oss:
   # dev：按你的真实 dev OSS/FC 资源填写（access key 等凭证放 .env）

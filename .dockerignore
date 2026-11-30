@@ -27,6 +27,8 @@ env
 data
 kawaru_logs
 test_temp
+# HMDB 本地样例数据（XML 全量 6.5 GB），镜像里不要；服务器上经 data/hmdb 挂载
+dbexample
 
 # 本地凭证 / 配置（绝不能进镜像）
 .env

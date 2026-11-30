@@ -124,6 +124,14 @@ class StorageSettings(BaseModel):
     stale_deletion_timeout_minutes: int = Field(default=30, ge=1, description="删除行停留超时阈值（分钟）：超过才允许兜底任务重投，避免和正在跑的 worker 抢")
     retry_file_deletions_interval_minutes: int = Field(default=15, ge=1, description="文件删除兜底重投任务（retry_stale_file_deletions）的扫描间隔（分钟）")
     retry_run_deletions_interval_minutes: int = Field(default=15, ge=1, description="run 删除兜底重投任务（retry_stale_run_deletions）的扫描间隔（分钟）")
+    hmdb_xml_root: str | None = Field(
+        default="/app/data/hmdb",
+        description=(
+            "HMDB 数据根目录（容器内路径），其下按版本分目录：{root}/{version}/{rel_path}。"
+            "默认值即 compose 给 app / migrate 的只读挂载点，服务器配置一般不用写；"
+            "显式设为 null 则关闭（XML 接口返回 503，部署时的同步跳过）"
+        ),
+    )
 
 
 class OSSSettings(BaseModel):

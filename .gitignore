@@ -216,3 +216,6 @@ config.yaml
 # logs
 kawaru_logs/
 *logs
+
+# HMDB 本地样例数据（hmdb.sqlite + 校验文件，XML 全量 6.5 GB）：不进 Git；服务器上放 data/hmdb/<版本>/
+dbexample/

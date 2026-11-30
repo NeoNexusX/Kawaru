@@ -22,6 +22,7 @@ from routers.callback import callback_router
 from routers.collection import collection_router
 from routers.experiment import originexperiment_router
 from routers.file import file_router
+from routers.hmdb import hmdb_router
 from routers.processing import processing_router
 from routers.stats import stats_router
 from routers.user import user_router
@@ -73,6 +74,7 @@ app.include_router(processing_router)
 app.include_router(stats_router)
 app.include_router(collection_router)
 app.include_router(annotation_router)
+app.include_router(hmdb_router)
 
 # update ：uvicorn run config
 if __name__ == "__main__":
