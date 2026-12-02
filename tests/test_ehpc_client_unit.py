@@ -4,10 +4,12 @@ from types import SimpleNamespace
 import pytest
 
 import tools.ehpc_client as ehpc
+from models.config_models import EhpcBaseSettings, EhpcSettings, EhpcStrategySettings
 
 
 def _task(**overrides):
     base = dict(
+        type="compute",
         command=["python", "/app/algorithm_processing.py"],
         results_prefix="hpc-algorithm",
         callback_env="ALGORITHM_FC_CALLBACK_URL",
@@ -15,6 +17,19 @@ def _task(**overrides):
     )
     base.update(overrides)
     return SimpleNamespace(**base)
+
+
+def _base(**overrides) -> EhpcBaseSettings:
+    base = dict(cpu_levels=[2, 4, 6, 8, 10, 12, 14, 16], memory_ratios=[1, 2, 4, 6, 8],
+                cpu_price=1.0, memory_price=1.0)
+    base.update(overrides)
+    return EhpcBaseSettings(**base)
+
+
+def _strategy(**overrides) -> EhpcStrategySettings:
+    strategy = dict(input_range_gib=[0, 200], system_disk_min=100, system_disk_ratio=2.0)
+    strategy.update(overrides)
+    return EhpcStrategySettings(**strategy)
 
 
 def _config(**overrides):
@@ -27,7 +42,9 @@ def _config(**overrides):
         vswitch_id="vsw-1",
         security_group_id="sg-1",
         enable_external_ip=True,
-        resources=SimpleNamespace(fallback_any_type=True, tiers=[]),
+        fallback_any_type=True,
+        base=_base(),
+        strategies={"compute": _strategy(), "memory": _strategy(input_range_gib=[0, 40])},
         tasks={"algorithm": _task()},
     )
     base.update(overrides)
@@ -35,7 +52,7 @@ def _config(**overrides):
 
 
 def _build(config=None, task=None, args=None, extra_env=None, task_name="algorithm"):
-    # _build_request 接收的是选档后的 resources（choose_resources 的返回形态）
+    # _build_request 接收的是算好的 resources（plan_resources 的返回形态）
     resources = SimpleNamespace(
         cores=4, memory_gib=8, system_disk_gib=100,
         instance_types=[], fallback_any_type=True,
@@ -114,6 +131,7 @@ def test_extra_env_is_merged():
 def test_callback_uses_task_env_and_path(monkeypatch):
     monkeypatch.setenv("FC_CALLBACK_TOKEN", "tok")
     task = _task(
+        type="memory",
         results_prefix="hpc-clustering",
         callback_env="CLUSTERING_FC_CALLBACK_URL",
         callback_path="/callback/clustering_callback",
@@ -154,6 +172,7 @@ async def test_submit_clustering_job_contract(monkeypatch):
         return "job-1"
 
     clustering_task = _task(
+        type="memory",
         command=["python", "/app/clustering_umap_kmeans.py"],
         results_prefix="hpc-clustering",
         callback_env="CLUSTERING_FC_CALLBACK_URL",
@@ -171,7 +190,7 @@ async def test_submit_clustering_job_contract(monkeypatch):
     assert captured["args"] == ["--run-id", "7", "--source-zarr-path", "processed/run_7.zarr"]
     assert captured["readable"] == ["processed/run_7.zarr"]
     assert captured["writable"] == ["processed/run_7.zarr", "hpc-clustering/7"]
-    # MEMORY_LIMIT_MB 由 _submit_job 按选档后的内存注入（memory_limit_env=True）
+    # MEMORY_LIMIT_MB 由 _submit_job 按 memory 型策略算出的内存注入（memory_limit_env=True）
     assert captured["memory_limit_env"] is True
     assert captured["input_bytes"] == 5 * 2**30
     assert captured.get("extra_env") is None
@@ -189,6 +208,7 @@ async def test_input_size_env_injected(monkeypatch):
         return "job-1"
 
     clustering_task = _task(
+        type="memory",
         command=["python", "/app/clustering_umap_kmeans.py"],
         results_prefix="hpc-clustering",
         callback_env="CLUSTERING_FC_CALLBACK_URL",
@@ -199,7 +219,7 @@ async def test_input_size_env_injected(monkeypatch):
     monkeypatch.setattr(ehpc, "_settings",
                         lambda: _config(tasks={"clustering": clustering_task},
                                         sts_duration_seconds=3600))
-    monkeypatch.setattr(ehpc, "choose_resources", lambda *_: SimpleNamespace(
+    monkeypatch.setattr(ehpc, "plan_resources", lambda *_: SimpleNamespace(
         cores=4, memory_gib=8, system_disk_gib=100,
         instance_types=[], fallback_any_type=True,
     ))
@@ -214,69 +234,122 @@ async def test_input_size_env_injected(monkeypatch):
     assert env["INPUT_SIZE_BYTES"] == "123"
 
 
-def _tier(max_input_gib, cores, memory_gib, system_disk_gib, instance_types=()):
-    return SimpleNamespace(
-        max_input_gib=max_input_gib, cores=cores, memory_gib=memory_gib,
-        system_disk_gib=system_disk_gib, instance_types=list(instance_types),
-    )
+class TestComputeResources:
+    """计算型：范围 0–200、最大核数 16 → 每 25 GiB 升 2 核，封顶 8 核；内存 = 核数 × 最小内存比。"""
+
+    def test_steps_and_cap(self):
+        cases = {0: (2, 2), 25: (2, 2), 25.1: (4, 4), 50: (4, 4), 75: (6, 6), 75.1: (8, 8), 220: (8, 8)}
+        for data_gib, expected in cases.items():
+            assert ehpc.compute_resources(_base(), _strategy(), data_gib) == expected
+
+    def test_range_scales_step(self):
+        # 范围 0–100 → 每 12.5 GiB 一级
+        assert ehpc.compute_resources(_base(), _strategy(input_range_gib=[0, 100]), 13) == (4, 4)
+
+    def test_memory_uses_smallest_ratio(self):
+        base = _base(memory_ratios=[8, 1, 4])  # 自动去重升序，最小值为 1
+        assert ehpc.compute_resources(base, _strategy(), 30) == (4, 4)
 
 
-class TestChooseResources:
-    """按输入大小选档；缺失/为 0 时用最后一档（最大资源，保守）。"""
+class TestZarrBudget:
+    """镜像预算公式：2 × floor((内存 MiB × 0.85 − 815) / 5.2)。"""
 
-    def _resources(self, tiers):
-        return SimpleNamespace(fallback_any_type=True, tiers=tiers)
+    def test_known_points(self):
+        strategy = _strategy()
+        assert ehpc.zarr_budget_mib(4, strategy) == 1024      # 4 GiB 内存恰好全量采样 1 GiB zarr
+        assert ehpc.zarr_budget_mib(8, strategy) == 2364
+        assert ehpc.zarr_budget_mib(128, strategy) == 42536   # 顶配 16 核 × 8 约 41.5 GiB
 
-    def test_missing_input_uses_last_tier(self):
-        tiers = [_tier(2, 2, 2, 10), _tier(8, 4, 4, 30), _tier(20, 4, 8, 50)]
-        resources = self._resources(tiers)
-        for input_bytes in (None, 0, -1):
-            chosen = ehpc.choose_resources(resources, input_bytes)
-            assert (chosen.cores, chosen.memory_gib, chosen.system_disk_gib) == (4, 8, 50)
+    def test_never_negative(self):
+        assert ehpc.zarr_budget_mib(0, _strategy()) == 0
 
-    def test_tier_boundaries(self):
-        tiers = [
-            _tier(2, 2, 2, 10, ["ecs.c9a.large"]),
-            _tier(8, 4, 4, 30, ["ecs.c9a.xlarge"]),
-            _tier(20, 4, 8, 50, ["ecs.g9ae.xlarge"]),
-        ]
-        resources = self._resources(tiers)
 
-        small = ehpc.choose_resources(resources, 2 * 2**30)          # 边界：≤2G 命中第一档
-        assert (small.cores, small.memory_gib, small.system_disk_gib) == (2, 2, 10)
-        assert small.instance_types == ["ecs.c9a.large"]
+class TestMemoryResources:
+    """内存型：够全量采样的组合里取总价最低，同价取核多的；都不够用最大配置。"""
 
-        medium = ehpc.choose_resources(resources, int(2.5 * 2**30))   # 2–8G
-        assert (medium.cores, medium.memory_gib, medium.system_disk_gib) == (4, 4, 30)
+    def test_picks_cheapest_that_fits(self):
+        base, strategy = _base(), _strategy()
+        assert ehpc.memory_resources(base, strategy, 1 * 2**30) == (2, 4)
+        assert ehpc.memory_resources(base, strategy, 2 * 2**30) == (2, 8)
+        assert ehpc.memory_resources(base, strategy, 8 * 2**30) == (4, 32)
 
-        edge = ehpc.choose_resources(resources, 8 * 2**30)            # 边界：≤8G 命中第二档
-        assert (edge.cores, edge.memory_gib, edge.system_disk_gib) == (4, 4, 30)
+    def test_tie_prefers_more_cores(self):
+        # 内存单价是核的 2 倍时，(2 核, 8G) 与 (6 核, 6G) 同为 18
+        base = _base(cpu_price=1.0, memory_price=2.0)
+        assert ehpc.memory_resources(base, _strategy(), 1500 * 2**20) == (6, 6)
 
-        large = ehpc.choose_resources(resources, int(8.5 * 2**30))    # 8–20G
-        assert (large.cores, large.memory_gib, large.system_disk_gib) == (4, 8, 50)
+    def test_beyond_budget_uses_max(self):
+        assert ehpc.memory_resources(_base(), _strategy(), 100 * 2**30) == (16, 128)
 
-    def test_beyond_last_tier_uses_last(self):
-        tiers = [_tier(2, 2, 2, 10), _tier(20, 4, 8, 50, ["ecs.g9ae.xlarge"])]
-        chosen = ehpc.choose_resources(self._resources(tiers), 50 * 2**30)
-        assert (chosen.cores, chosen.memory_gib, chosen.system_disk_gib) == (4, 8, 50)
-        assert chosen.instance_types == ["ecs.g9ae.xlarge"]
 
-    def test_tier_without_types_means_self_selection(self):
-        chosen = ehpc.choose_resources(self._resources([_tier(2, 2, 2, 10)]), 1 * 2**30)
-        assert chosen.instance_types == []
+class TestPlanResources:
+    """按任务 type 选策略并算系统盘；D：计算型 = 输入，内存型 = zarr / 2。"""
 
-    def test_fallback_any_type_inherited(self):
-        chosen = ehpc.choose_resources(self._resources([_tier(2, 2, 2, 10)]), 1 * 2**30)
-        assert chosen.fallback_any_type is True
+    def test_compute_disk_is_input_plus_output(self):
+        chosen = ehpc.plan_resources(_config(), _task(), 120 * 2**30)
+        assert (chosen.cores, chosen.memory_gib, chosen.system_disk_gib) == (8, 8, 240)
+        assert chosen.instance_types == [] and chosen.fallback_any_type is True
 
-    def test_model_requires_at_least_one_tier(self):
-        from models.config_models import EhpcResourceSettings
-        with pytest.raises(Exception, match="tiers"):
-            EhpcResourceSettings()
+    def test_memory_disk_is_zarr_size(self):
+        chosen = ehpc.plan_resources(_config(), _task(type="memory"), 300 * 2**30)
+        # D = 150 GiB → 盘 = 300；超过全量采样预算 → 最大配置
+        assert (chosen.cores, chosen.memory_gib, chosen.system_disk_gib) == (16, 128, 300)
+
+    def test_disk_floor_and_missing_input(self):
+        chosen = ehpc.plan_resources(_config(), _task(), 2 * 2**30)
+        assert (chosen.cores, chosen.memory_gib, chosen.system_disk_gib) == (2, 2, 100)
+        assert ehpc.plan_resources(_config(), _task(), None).system_disk_gib == 100
+
+    def test_unknown_type_raises(self):
+        with pytest.raises(KeyError):
+            ehpc.plan_resources(_config(), _task(type="gpu"), 2**30)
+
+
+class TestResourceModels:
+    """配置模型启动即校验，不等 Worker 提交任务时才报错。"""
+
+    def test_strategy_range_must_be_ordered(self):
+        with pytest.raises(Exception, match="input_range_gib"):
+            EhpcStrategySettings(input_range_gib=[10, 0])
+
+    def test_base_dedupes_and_sorts(self):
+        base = EhpcBaseSettings(cpu_levels=[8, 2, 2, 4], memory_ratios=[4, 1])
+        assert base.cpu_levels == [2, 4, 8] and base.memory_ratios == [1, 4]
+        with pytest.raises(Exception, match="positive"):
+            EhpcBaseSettings(cpu_levels=[2, 0], memory_ratios=[1])
+
+    @staticmethod
+    def _ehpc_settings(strategies) -> EhpcSettings:
+        scripts = {"raw_convert": "imz_to_zarr.py", "preview": "imzml_preview.py",
+                   "algorithm": "algorithm_processing.py", "clustering": "clustering_umap_kmeans.py"}
+        callbacks = {"raw_convert": "algorithm_callback", "algorithm": "algorithm_callback",
+                     "clustering": "clustering_callback"}
+        tasks = {}
+        for name, script in scripts.items():
+            task = {"type": "memory" if name == "clustering" else "compute",
+                    "command": ["python", f"/app/{script}"], "results_prefix": f"hpc-{name}"}
+            if name == "preview":
+                task["callbacks"] = {
+                    "feature": {"env": "FEATURE_FC_CALLBACK_URL", "path": "/callback/umap_callback"},
+                    "tic": {"env": "TIC_FC_CALLBACK_URL", "path": "/callback/tic_callback"},
+                }
+            else:
+                task["callback_env"] = f"{name.upper()}_FC_CALLBACK_URL"
+                task["callback_path"] = f"/callback/{callbacks[name]}"
+            tasks[name] = task
+        return EhpcSettings(region="cn-hangzhou", image="img", vswitch_id="vsw-1",
+                            security_group_id="sg-1", base=_base(), strategies=strategies, tasks=tasks)
+
+    def test_task_type_needs_strategy(self):
+        with pytest.raises(Exception, match="ehpc.tasks.clustering.type"):
+            self._ehpc_settings({"compute": _strategy()})
+        settings = self._ehpc_settings(
+            {"compute": _strategy(), "memory": _strategy(input_range_gib=[0, 40])})
+        assert settings.strategies["memory"].input_range_gib == (0, 40)
 
 
 def test_build_request_uses_chosen_resources():
-    """_build_request 用传入的 resources（选档结果），不是 config.resources 的固定值。"""
+    """_build_request 用传入的 resources（算好的结果），不是配置里的固定值。"""
     chosen = SimpleNamespace(
         cores=4, memory_gib=4, system_disk_gib=40,
         instance_types=["ecs.c9a.xlarge"], fallback_any_type=True,

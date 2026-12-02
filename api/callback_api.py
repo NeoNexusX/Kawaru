@@ -208,7 +208,7 @@ async def oss_upload_callback(
             imzml_path=imzml_path,
             image_dest=image_dest,
             mode=mode,
-            # 按解压后实际大小选资源档；缺省会被 choose_resources 兜底到最大档
+            # 按解压后实际大小（imzML+ibd）算资源；缺失会按 0 处理
             input_bytes=extracted_total_size,
         ))
 

@@ -18,7 +18,7 @@ class _TaskParams(BaseModel):
 
     input_bytes: int = Field(
         ge=0,
-        description="输入总字节数（必填）；EHPC 选资源档位并注入容器 INPUT_SIZE_BYTES",
+        description="输入总字节数（必填）；EHPC 按它算资源并注入容器 INPUT_SIZE_BYTES",
     )
 
 
