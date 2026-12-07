@@ -14,11 +14,12 @@ E-HPC INSTANT 作业提交（四个计算任务：raw_convert / preview / algori
 容器环境变量（由 _job_env 注入；INSTANT 限制 20 个变量、单项 ≤256 字符）：
     OSS_BUCKET_NAME / OSS_ENDPOINT_URL / OSS_RESULTS_PREFIX（manifest 归档前缀）
     STS 临时凭证（OSS_TOKEN_n 分块）
-    INPUT_SIZE_BYTES（四个任务的输入总字节数，由载荷 input_bytes 注入）
-    MEMORY_LIMIT_MB（仅 clustering，按策略算出的内存注入）
+    MEMORY_LIMIT_MB（Zarr UMAP、上传后预览 feature 模式：按策略算出的内存注入）
     回调 URL + CALLBACK_TOKEN（可选，不设则不回调）：
         RAW_CONVERT_FC_CALLBACK_URL / ALGORITHM_FC_CALLBACK_URL / CLUSTERING_FC_CALLBACK_URL
         FEATURE_FC_CALLBACK_URL 或 TIC_FC_CALLBACK_URL（preview 按 mode 选择）
+    INPUT_SIZE_BYTES 不再注入：最新镜像说明未要求该变量，镜像从源 zarr 元数据和
+    MEMORY_LIMIT_MB 自行推算预算；载荷 input_bytes 只用于后端算资源。
 
 复用：
     - storage.oss.oss_storage._assume_role 签发按 run 收窄的 STS
@@ -31,6 +32,7 @@ import json
 import math
 import os
 import posixpath
+from fractions import Fraction
 from types import SimpleNamespace
 
 from alibabacloud_credentials.client import Client as CredentialClient
@@ -63,9 +65,15 @@ ENV_VALUE_LIMIT = 256          # 单个环境变量值 / Command 单项上限（
 MAX_ENV_VARS = 20              # 环境变量总数上限（STS token 分块也占名额）
 MAX_ARGS = 10                  # Arg 总数上限
 MAX_COMMAND_ITEMS = 20         # Command 条数上限
-# 作业脚本约定的退出码（0 成功 / 2 管线失败 / 3 manifest 上传失败 / 64 配置或凭证错误；
-# 1 为容器内未预期崩溃），命中即不再重试
-NO_RETRY_EXIT_CODES = (1, 2, 3, 64)
+# 计算型资源阶梯：2 核粒度，起步 4 核、封顶 8 核（改这两个常量即可调整，无需改配置）。
+# 最新策略要求计算型从 4 核 / 4G 起步，所以抽掉 2 核这一格。
+COMPUTE_MIN_CORES = 4
+COMPUTE_MAX_CORES = 8
+# 作业脚本约定的退出码，命中即不再重试。INSTANT 没有「关闭整单重试」的开关
+# （RetryCount 合法值 1–10），只能在这里逐条枚举 ExitCodeActions（上限 10 条）：
+# 0 成功 / 1 容器内未预期崩溃 / 2 管线失败 / 3 manifest 上传失败 / 64 参数或凭证错误 /
+# 124 外层 IO 超时 / 127 命令找不到 / 130 SIGINT / 137 SIGKILL（OOM）/ 143 SIGTERM
+NO_RETRY_EXIT_CODES = (1, 2, 3, 64, 124, 127, 130, 137, 143)
 _TRUE_VALUES = ("1", "true", "yes", "on")
 
 
@@ -180,43 +188,47 @@ def _callback_env(config, task, *, callback_env: str | None = None,
 
 #########################
 # 资源策略（ehpc.base + ehpc.strategies，按任务 type 选择；不钉 InstanceTypes，由 INSTANT 自选）
-# 数据量 D（GiB）：计算型 = 输入字节数（imzML+ibd）；内存型 = 源 zarr 字节数 / zarr_per_matrix
+# 系统盘的数据量 D（GiB）：计算型 = 输入字节数（imzML+ibd）；内存型 = 源 zarr 字节数 / zarr_per_matrix
+# 内存型的选档依据是「完整拟合矩阵」字节数（N × P × 4，由 API 层读 zarr 元数据传入），不再是 zarr 总大小
 #########################
 def compute_resources(base, strategy, data_gib: float) -> tuple[int, int]:
-    """计算型：输入每「范围 / 最大核数 × 2」GiB 升 2 核，封顶 8 核；内存 = 核数 × 最小内存比。
+    """计算型：输入每「范围 / 最大核数 × 2」GiB 升 2 核，起步 4 核、封顶 8 核；内存 = 核数 × 最小内存比。
 
-    范围 0–200、最大核数 16 时每 25 GiB 一级（2/4/6/8 核）；超出范围只封顶不报错。
-    流式读输入、内存靠 swap 兜底，所以内存给得少；swap 是否够快需实测。
+    范围 0–200、最大核数 16 时每 25 GiB 一级（4/6/8 核，≤50 GiB 都是 4 核）；
+    超出范围只封顶不报错。流式读输入、内存靠 swap 兜底，所以内存给得少；swap 是否够快需实测。
     """
     lo, hi = strategy.input_range_gib
     gib_per_step = (hi - lo) / max(base.cpu_levels) * 2
     step = math.ceil(max(data_gib, 0) / gib_per_step)
-    cores = 2 * max(1, min(4, step))
+    cores = min(COMPUTE_MAX_CORES, max(COMPUTE_MIN_CORES, 2 * max(1, step)))
     return cores, cores * base.memory_ratios[0]
 
 
-def zarr_budget_mib(memory_gib: float, strategy) -> int:
-    """该内存下能 100% 采样的 zarr 上限（MiB）。
+def matrix_budget_mib(memory_gib: float, strategy) -> int:
+    """该内存下能 100% 采样的拟合矩阵上限（MiB）。
 
-    镜像预算按未压缩矩阵算：可用内存 × usable_ratio 扣掉固定开销后，每 MiB 矩阵占
-    budget_mib_per_matrix_mib MiB；矩阵 ≈ zarr / zarr_per_matrix，所以乘回去。
+    镜像按实测拟合的预算：可用内存（usable_ratio 后的 MiB）扣掉固定开销，
+    每 MiB 未压缩矩阵占 budget_mib_per_matrix_mib MiB。用 Fraction 保持与镜像一致的精确小数运算。
     """
-    usable_mib = memory_gib * 1024 * strategy.budget_usable_ratio - strategy.budget_overhead_mib
-    matrix_mib = math.floor(usable_mib / strategy.budget_mib_per_matrix_mib)
-    return int(strategy.zarr_per_matrix * max(0, matrix_mib))
+    usable_mib = memory_gib * 1024 * Fraction(str(strategy.budget_usable_ratio))
+    matrix_mib = (usable_mib - strategy.budget_overhead_mib) // Fraction(
+        str(strategy.budget_mib_per_matrix_mib),
+    )
+    return int(max(0, matrix_mib))
 
 
-def memory_resources(base, strategy, zarr_bytes: int) -> tuple[int, int]:
+def memory_resources(base, strategy, matrix_bytes: int) -> tuple[int, int]:
     """内存型：100% 采样前提下单价合计最低的 (核数, 内存 GiB)，同价取核多的。
 
-    没有任何组合够全量采样时用最大配置，由镜像按 MEMORY_LIMIT_MB 自动降为抽样。
+    matrix_bytes 为完整 float32 矩阵字节数（N × P × 4）。没有任何组合够全量采样时
+    用最大配置，由镜像按 MEMORY_LIMIT_MB 自动降为抽样。
     """
-    zarr_mib = zarr_bytes / 2**20
+    matrix_mib = matrix_bytes / 2**20
     candidates = [
         (round(cpu * base.cpu_price + cpu * ratio * base.memory_price, 9), cpu, cpu * ratio)
         for cpu in base.cpu_levels
         for ratio in base.memory_ratios
-        if zarr_budget_mib(cpu * ratio, strategy) >= zarr_mib
+        if matrix_budget_mib(cpu * ratio, strategy) >= matrix_mib
     ]
     if not candidates:
         return max(base.cpu_levels), max(base.cpu_levels) * max(base.memory_ratios)
@@ -224,18 +236,27 @@ def memory_resources(base, strategy, zarr_bytes: int) -> tuple[int, int]:
     return cpu, memory
 
 
-def plan_resources(config, task, input_bytes: int | None) -> SimpleNamespace:
+def plan_resources(config, task, input_bytes: int | None,
+                   matrix_bytes: int | None = None) -> SimpleNamespace:
     """按任务的 type 选策略，算出 Cores / Memory / 系统盘。
 
     系统盘 = ceil(max(system_disk_min, system_disk_ratio × D))，三类计算任务是输入 + 输出，
     聚类 D = zarr / 2 时正好等于 zarr 大小（下载源 zarr 落盘）。
+    聚类内存按 matrix_bytes 选（缺失时回退 zarr / zarr_per_matrix 的旧估算并告警）。
     input_bytes 缺失按 0 处理（载荷模型要求必填，这里只是防御）。
     """
     strategy = config.strategies[task.type]
     data_gib = (input_bytes or 0) / 2**30
     if task.type == "memory":
         data_gib /= strategy.zarr_per_matrix
-        cores, memory_gib = memory_resources(config.base, strategy, input_bytes or 0)
+        basis_bytes = matrix_bytes
+        if basis_bytes is None:
+            basis_bytes = int((input_bytes or 0) / strategy.zarr_per_matrix)
+            logger.warning(
+                "clustering matrix_bytes missing, falling back to zarr/%s estimate",
+                strategy.zarr_per_matrix,
+            )
+        cores, memory_gib = memory_resources(config.base, strategy, basis_bytes)
     else:
         cores, memory_gib = compute_resources(config.base, strategy, data_gib)
     return SimpleNamespace(
@@ -394,6 +415,7 @@ async def _submit_job(config, task_name: str, *, target_id: int, id_field: str =
                       args: list[str],
                       readable: list[str], writable: list[str],
                       input_bytes: int | None = None,
+                      matrix_bytes: int | None = None,
                       memory_limit_env: bool = False,
                       extra_env: dict[str, str] | None = None,
                       callback_env: str | None = None,
@@ -401,12 +423,11 @@ async def _submit_job(config, task_name: str, *, target_id: int, id_field: str =
     """通用提交：按策略算资源 → 收窄会话策略 → AssumeRole → CreateJob（含售罄回退）。
 
     target_id 为任务标识（run_id 或 file_id），id_field 只用于日志；
+    matrix_bytes 仅内存型（聚类）用于选内存，其余任务忽略；
     callback_env/callback_path 用于按 mode 覆盖任务默认回调（preview）。
     """
     task = _task_config(config, task_name)
-    resources = plan_resources(config, task, input_bytes)
-    if input_bytes is not None:
-        extra_env = {**(extra_env or {}), "INPUT_SIZE_BYTES": str(input_bytes)}
+    resources = plan_resources(config, task, input_bytes, matrix_bytes)
     if memory_limit_env:
         extra_env = {**(extra_env or {}), "MEMORY_LIMIT_MB": str(resources.memory_gib * 1024)}
     policy = _session_policy(OSS_BUCKET_NAME, readable, writable)  # type: ignore[arg-type]
@@ -470,10 +491,12 @@ async def submit_algorithm_job(*, run_id: int, imzml_path: str, config_json: str
 
 
 async def submit_clustering_job(*, run_id: int, source_zarr_path: str,
-                                input_bytes: int | None = None) -> str:
+                                input_bytes: int | None = None,
+                                matrix_bytes: int | None = None) -> str:
     """提交 UMAP 聚类作业（结果写回源 zarr），返回 job_id。
 
-    命令契约见模块 docstring；MEMORY_LIMIT_MB 按 memory 型策略算出的内存自动注入。
+    命令契约见模块 docstring；内存按 matrix_bytes（完整矩阵 N × P × 4）选档，
+    缺失时回退 zarr / zarr_per_matrix 估算；MEMORY_LIMIT_MB 按算出的内存自动注入。
     """
     config = _settings()
     task = _task_config(config, "clustering")
@@ -485,7 +508,7 @@ async def submit_clustering_job(*, run_id: int, source_zarr_path: str,
         args=["--run-id", str(run_id), "--source-zarr-path", source],
         readable=[source],
         writable=[source, _manifest_prefix(task, run_id)],
-        input_bytes=input_bytes, memory_limit_env=True,
+        input_bytes=input_bytes, matrix_bytes=matrix_bytes, memory_limit_env=True,
     )
 
 
@@ -545,6 +568,7 @@ async def submit_preview_job(*, file_id: int, imzml_path: str, image_dest: str,
     """提交上传后预览作业（feature: UMAP/TIC/离子图；tic: 仅 TIC），返回 job_id。
 
     回调按 mode 取 tasks.preview.callbacks.<mode>；manifest 前缀为 {prefix}/{mode}/{file_id}。
+    feature 模式按最新镜像说明注入 MEMORY_LIMIT_MB（镜像据此算 10% 拟合预算），tic 不需要。
     """
     if mode not in PREVIEW_MODES:
         raise ValueError(f"preview mode must be one of {PREVIEW_MODES}")
@@ -566,5 +590,7 @@ async def submit_preview_job(*, file_id: int, imzml_path: str, image_dest: str,
         readable=[input_dir],
         writable=[image_dest.rstrip("/"), _manifest_prefix(task, file_id, suffix=mode)],
         input_bytes=input_bytes,
+        # feature 模式也跑 UMAP：按最新镜像说明传实际分配内存，镜像据此算拟合预算
+        memory_limit_env=(mode == "feature"),
         callback_env=callback.env, callback_path=callback.path,
     )

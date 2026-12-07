@@ -258,6 +258,7 @@ async def algorithm_callback(
     output_size = callback_info.output_size
     error_type = callback_info.error_type
     error_message = callback_info.error_message
+    attempt_id = callback_info.attempt_id
 
     try:
         # include_deleting=True：需要看到删除流程中的 run 才能拦截并清理对象
@@ -291,7 +292,8 @@ async def algorithm_callback(
             )
             await async_session.commit()
             await async_session.refresh(run_record)
-            logger.info("algorithm callback failed run_id=%s error=%s", run_id, error_message)
+            logger.info("algorithm callback failed run_id=%s attempt_id=%s error=%s",
+                        run_id, attempt_id, error_message)
             return run_record
 
         # 幂等：run 已是 COMPLETED 说明首次成功回调已提交（状态与配额同事务落库），
@@ -361,8 +363,8 @@ async def algorithm_callback(
         await async_session.refresh(run_record)
 
         logger.info(
-            "algorithm callback success run_id=%s out_path=%s output_size=%s",
-            run_id, out_path, output_size,
+            "algorithm callback success run_id=%s attempt_id=%s out_path=%s output_size=%s",
+            run_id, attempt_id, out_path, output_size,
         )
         return run_record
 
@@ -382,6 +384,7 @@ async def _handle_preview_callback(
     is_success: bool,
     image_path: str | None,
     error_message: str | None,
+    attempt_id: str | None = None,
 ) -> FileInDB:
     """
     TIC/UMAP 预览图回调共享处理（两个入口仅回调模型不同，逻辑完全一致）。
@@ -403,8 +406,8 @@ async def _handle_preview_callback(
             raise file_content_missing_exception
 
         if not is_success:
-            logger.warning("%s generation failed file_id=%s error=%s",
-                           source, file_id, error_message)
+            logger.warning("%s generation failed file_id=%s attempt_id=%s error=%s",
+                           source, file_id, attempt_id, error_message)
             return file_record
 
         # 对象存在性：落库前探测图片目录（尾 / 走前缀探测；目录非空即通过，
@@ -418,7 +421,8 @@ async def _handle_preview_callback(
         await async_session.commit()
         await async_session.refresh(file_record)
 
-        logger.info("%s callback success file_id=%s image_path=%s", source, file_id, image_path)
+        logger.info("%s callback success file_id=%s attempt_id=%s image_path=%s",
+                    source, file_id, attempt_id, image_path)
         return file_record
 
     except HTTPException:
@@ -440,7 +444,7 @@ async def tic_callback(
     return await _handle_preview_callback(
         async_session, "tic",
         callback_info.file_id, callback_info.is_success,
-        callback_info.image_path, callback_info.error_message,
+        callback_info.image_path, callback_info.error_message, callback_info.attempt_id,
     )
 
 
@@ -455,7 +459,7 @@ async def umap_callback(
     return await _handle_preview_callback(
         async_session, "umap",
         callback_info.file_id, callback_info.is_success,
-        callback_info.image_path, callback_info.error_message,
+        callback_info.image_path, callback_info.error_message, callback_info.attempt_id,
     )
 
 
@@ -472,6 +476,7 @@ async def clustering_callback(
     is_success = callback_info.is_success
     error_type = callback_info.error_type
     error_message = callback_info.error_message
+    attempt_id = callback_info.attempt_id
 
     try:
         # include_deleting=True：需要看到删除流程中的 run 才能拦截
@@ -497,7 +502,8 @@ async def clustering_callback(
             )
             await async_session.commit()
             await async_session.refresh(run_record)
-            logger.info("clustering callback failed run_id=%s error=%s", run_id, error_message)
+            logger.info("clustering callback failed run_id=%s attempt_id=%s error=%s",
+                        run_id, attempt_id, error_message)
             return run_record
 
         # 更新聚类状态
@@ -509,7 +515,7 @@ async def clustering_callback(
         await async_session.commit()
         await async_session.refresh(run_record)
 
-        logger.info("clustering callback success run_id=%s", run_id)
+        logger.info("clustering callback success run_id=%s attempt_id=%s", run_id, attempt_id)
         return run_record
 
     except HTTPException:

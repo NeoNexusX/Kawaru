@@ -183,7 +183,7 @@ async def test_submit_clustering_job_contract(monkeypatch):
     monkeypatch.setattr(ehpc, "_submit_job", fake_submit)
 
     job_id = await ehpc.submit_clustering_job(run_id=7, source_zarr_path="processed/run_7.zarr",
-                                              input_bytes=5 * 2**30)
+                                              input_bytes=5 * 2**30, matrix_bytes=3 * 2**30)
 
     assert job_id == "job-1"
     assert captured["task_name"] == "clustering"
@@ -193,11 +193,12 @@ async def test_submit_clustering_job_contract(monkeypatch):
     # MEMORY_LIMIT_MB 由 _submit_job 按 memory 型策略算出的内存注入（memory_limit_env=True）
     assert captured["memory_limit_env"] is True
     assert captured["input_bytes"] == 5 * 2**30
+    assert captured["matrix_bytes"] == 3 * 2**30
     assert captured.get("extra_env") is None
 
 
-async def test_input_size_env_injected(monkeypatch):
-    """四个任务统一把输入总字节数注入容器环境变量 INPUT_SIZE_BYTES。"""
+async def test_env_excludes_input_size_bytes(monkeypatch):
+    """INPUT_SIZE_BYTES 已按最新镜像说明移除；聚类只额外注入 MEMORY_LIMIT_MB。"""
     captured = {}
 
     async def fake_assume_role(*_args, **_kwargs):
@@ -231,37 +232,67 @@ async def test_input_size_env_injected(monkeypatch):
 
     container = captured["Tasks"][0]["TaskSpec"]["TaskExecutor"][0]["Container"]
     env = {item["Name"]: item["Value"] for item in container["EnvironmentVars"]}
-    assert env["INPUT_SIZE_BYTES"] == "123"
+    assert "INPUT_SIZE_BYTES" not in env
+    assert env["MEMORY_LIMIT_MB"] == "8192"
+
+
+async def test_preview_feature_injects_memory_limit(monkeypatch):
+    """feature 模式也跑 UMAP：按最新镜像说明传 MEMORY_LIMIT_MB；tic 不传。"""
+    captured = {}
+
+    async def fake_submit(config, task_name, **kwargs):
+        captured.update(kwargs)
+        return "job-1"
+
+    preview_task = SimpleNamespace(
+        type="compute",
+        command=["python", "/app/imzml_preview.py"],
+        results_prefix="hpc-preview",
+        callbacks={
+            "feature": SimpleNamespace(env="FEATURE_FC_CALLBACK_URL",
+                                       path="/callback/umap_callback"),
+            "tic": SimpleNamespace(env="TIC_FC_CALLBACK_URL", path="/callback/tic_callback"),
+        },
+    )
+    monkeypatch.setattr(ehpc, "_settings", lambda: _config(tasks={"preview": preview_task}))
+    monkeypatch.setattr(ehpc, "_submit_job", fake_submit)
+
+    for mode, expected in (("feature", True), ("tic", False)):
+        await ehpc.submit_preview_job(file_id=9, imzml_path="origin/a.imzML",
+                                      image_dest="images/pub/", mode=mode)
+        assert captured["memory_limit_env"] is expected
 
 
 class TestComputeResources:
-    """计算型：范围 0–200、最大核数 16 → 每 25 GiB 升 2 核，封顶 8 核；内存 = 核数 × 最小内存比。"""
+    """计算型：范围 0–200、最大核数 16 → 每 25 GiB 升 2 核；起步 4 核、封顶 8 核。"""
 
     def test_steps_and_cap(self):
-        cases = {0: (2, 2), 25: (2, 2), 25.1: (4, 4), 50: (4, 4), 75: (6, 6), 75.1: (8, 8), 220: (8, 8)}
+        cases = {0: (4, 4), 25: (4, 4), 50: (4, 4), 50.1: (6, 6),
+                 75: (6, 6), 75.1: (8, 8), 220: (8, 8)}
         for data_gib, expected in cases.items():
             assert ehpc.compute_resources(_base(), _strategy(), data_gib) == expected
 
     def test_range_scales_step(self):
-        # 范围 0–100 → 每 12.5 GiB 一级
+        # 范围 0–100 → 每 12.5 GiB 一级；起步仍为 4 核
         assert ehpc.compute_resources(_base(), _strategy(input_range_gib=[0, 100]), 13) == (4, 4)
+        assert ehpc.compute_resources(_base(), _strategy(input_range_gib=[0, 100]), 26) == (6, 6)
 
     def test_memory_uses_smallest_ratio(self):
         base = _base(memory_ratios=[8, 1, 4])  # 自动去重升序，最小值为 1
         assert ehpc.compute_resources(base, _strategy(), 30) == (4, 4)
 
 
-class TestZarrBudget:
-    """镜像预算公式：2 × floor((内存 MiB × 0.85 − 815) / 5.2)。"""
+class TestMatrixBudget:
+    """镜像预算公式：floor((内存 MiB × 0.95 − 1200) / 2.8)，按完整矩阵计。"""
 
     def test_known_points(self):
         strategy = _strategy()
-        assert ehpc.zarr_budget_mib(4, strategy) == 1024      # 4 GiB 内存恰好全量采样 1 GiB zarr
-        assert ehpc.zarr_budget_mib(8, strategy) == 2364
-        assert ehpc.zarr_budget_mib(128, strategy) == 42536   # 顶配 16 核 × 8 约 41.5 GiB
+        assert ehpc.matrix_budget_mib(4, strategy) == 961
+        assert ehpc.matrix_budget_mib(8, strategy) == 2350
+        assert ehpc.matrix_budget_mib(128, strategy) == 44042   # 顶配 16 核 × 8 约 43 GiB 矩阵
 
     def test_never_negative(self):
-        assert ehpc.zarr_budget_mib(0, _strategy()) == 0
+        assert ehpc.matrix_budget_mib(0, _strategy()) == 0
 
 
 class TestMemoryResources:
@@ -269,7 +300,7 @@ class TestMemoryResources:
 
     def test_picks_cheapest_that_fits(self):
         base, strategy = _base(), _strategy()
-        assert ehpc.memory_resources(base, strategy, 1 * 2**30) == (2, 4)
+        assert ehpc.memory_resources(base, strategy, 1 * 2**30) == (2, 8)
         assert ehpc.memory_resources(base, strategy, 2 * 2**30) == (2, 8)
         assert ehpc.memory_resources(base, strategy, 8 * 2**30) == (4, 32)
 
@@ -283,7 +314,7 @@ class TestMemoryResources:
 
 
 class TestPlanResources:
-    """按任务 type 选策略并算系统盘；D：计算型 = 输入，内存型 = zarr / 2。"""
+    """按任务 type 选策略并算系统盘；内存选档用矩阵大小，盘用 zarr 大小。"""
 
     def test_compute_disk_is_input_plus_output(self):
         chosen = ehpc.plan_resources(_config(), _task(), 120 * 2**30)
@@ -291,13 +322,20 @@ class TestPlanResources:
         assert chosen.instance_types == [] and chosen.fallback_any_type is True
 
     def test_memory_disk_is_zarr_size(self):
-        chosen = ehpc.plan_resources(_config(), _task(type="memory"), 300 * 2**30)
-        # D = 150 GiB → 盘 = 300；超过全量采样预算 → 最大配置
-        assert (chosen.cores, chosen.memory_gib, chosen.system_disk_gib) == (16, 128, 300)
+        chosen = ehpc.plan_resources(_config(), _task(type="memory"), 300 * 2**30,
+                                     matrix_bytes=20 * 2**30)
+        # 盘 D = 150 GiB → 300；内存按 20 GiB 矩阵：64G 才够全量采样
+        assert (chosen.cores, chosen.memory_gib, chosen.system_disk_gib) == (8, 64, 300)
+
+    def test_memory_falls_back_to_zarr_estimate(self):
+        # 旧载荷没有 matrix_bytes：按 zarr / 2 估算（20 GiB zarr → 10 GiB 矩阵 → 32G 内存）
+        chosen = ehpc.plan_resources(_config(), _task(type="memory"), 20 * 2**30,
+                                     matrix_bytes=None)
+        assert (chosen.cores, chosen.memory_gib, chosen.system_disk_gib) == (4, 32, 100)
 
     def test_disk_floor_and_missing_input(self):
         chosen = ehpc.plan_resources(_config(), _task(), 2 * 2**30)
-        assert (chosen.cores, chosen.memory_gib, chosen.system_disk_gib) == (2, 2, 100)
+        assert (chosen.cores, chosen.memory_gib, chosen.system_disk_gib) == (4, 4, 100)
         assert ehpc.plan_resources(_config(), _task(), None).system_disk_gib == 100
 
     def test_unknown_type_raises(self):

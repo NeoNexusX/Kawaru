@@ -254,17 +254,19 @@ class EhpcStrategySettings(BaseModel):
     """某一类任务的资源策略参数（ehpc.strategies.<type>）。
 
     系统盘 = ceil(max(system_disk_min, system_disk_ratio × D))，D 为数据量（GiB）：
-    计算型 D = 输入字节数（imzML+ibd），内存型 D = 源 zarr 字节数 / zarr_per_matrix。
-    预算常量（budget_*）是镜像里 UMAP 全量采样的内存预算公式，随镜像版本同步。
+    计算型 D = 输入字节数（imzML+ibd），内存型 D = 源 zarr 字节数 / zarr_per_matrix（下载落盘）。
+    内存型选档用完整 float32 矩阵字节数（N × P × 4，API 层读 zarr 元数据），预算公式为
+    实测拟合版本：拟合矩阵预算 = floor((内存 MiB × usable_ratio − overhead) / 每 MiB 矩阵占用)。
+    预算常量（budget_*）随镜像版本同步。
     """
     model_config = ConfigDict(extra="forbid")
-    input_range_gib: tuple[float, float] = Field(description="[最小, 最大] 输入范围（GiB）；计算型按范围线性分核，超出只封顶不报错")
+    input_range_gib: tuple[float, float] = Field(description="[最小, 最大] 输入范围（GiB）；计算型按范围线性分核，内存型仅作说明性范围")
     system_disk_min: int = Field(default=100, ge=10, description="系统盘下限（GiB）")
     system_disk_ratio: float = Field(default=2.0, gt=0, description="系统盘 = ratio × D（输入 + 输出都落盘）")
-    budget_usable_ratio: float = Field(default=0.85, gt=0, le=1, description="可用内存比例")
-    budget_overhead_mib: float = Field(default=815, ge=0, description="固定开销（MiB）")
-    budget_mib_per_matrix_mib: float = Field(default=5.2, gt=0, description="每 MiB 未压缩矩阵占用的内存（MiB）")
-    zarr_per_matrix: float = Field(default=2.0, gt=0, description="zarr 双份存储，矩阵 ≈ zarr / 该值")
+    budget_usable_ratio: float = Field(default=0.95, gt=0, le=1, description="可用内存比例（镜像实测拟合）")
+    budget_overhead_mib: float = Field(default=1200, ge=0, description="固定开销（MiB，镜像实测拟合）")
+    budget_mib_per_matrix_mib: float = Field(default=2.8, gt=0, description="每 MiB 未压缩矩阵占用的内存（MiB，镜像实测拟合）")
+    zarr_per_matrix: float = Field(default=2.0, gt=0, description="zarr 双份存储：仅用于系统盘 D 与 matrix_bytes 缺失时的估算，内存选档直接用矩阵大小")
 
     @field_validator("input_range_gib")
     @classmethod

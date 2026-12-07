@@ -21,6 +21,7 @@ from alibabacloud_oss_v2 import (
     DeleteMultipleObjectsRequest,
     DeleteObject,
     DeleteObjectRequest,
+    GetObjectRequest,
     HeadObjectRequest,
     ListObjectsV2Request,
     PutObjectTaggingRequest,
@@ -114,6 +115,11 @@ class OssStorage:
         """获取 OSS 文件大小；出错或超时返回 0。"""
         size = await _wait_bounded(_head_object_size(file_path), None, "get oss file size", file_path)
         return size or 0
+
+    @staticmethod
+    async def get_json_object(file_path: str) -> dict | None:
+        """读取 OSS 上的小 JSON 对象（zarr 元数据等）；不存在/超时/解析失败返回 None。"""
+        return await _wait_bounded(_get_json_object(file_path), None, "get oss json object", file_path)
 
     @staticmethod
     async def delete_file(file_path: str | list[str]) -> bool | None:
@@ -306,6 +312,34 @@ async def _head_object_size(file_path: str) -> int | None:
 
         except Exception as e: # pylint:disable = broad-exception-caught
             logger.error(f"failed to get oss file size: {e}")
+            return None
+
+
+async def _get_json_object(file_path: str) -> dict | None:
+    """读取 OSS 上的小 JSON 对象（如 zarr 元数据）；不存在/解析失败返回 None。
+
+    只用于元数据级别的对象（几百字节），body 一次性读出，不走中转的流式路径。
+    """
+    async with create_oss_client_context() as oss_client:
+        try:
+            if oss_client is None:
+                logger.error("oss client create failed")
+                return None
+            if not OSS_BUCKET_NAME:
+                logger.error("oss bucket name not set")
+                return None
+            req = GetObjectRequest(bucket=OSS_BUCKET_NAME, key=file_path) # type: ignore
+            res = await oss_client.get_object(req)
+            if res.status_code != 200:
+                logger.warning("oss json object %s not found", file_path)
+                return None
+            data = json.loads((await res.body.read()).decode("utf-8")) # type: ignore
+            if not isinstance(data, dict):
+                logger.warning("oss json object %s is not a JSON object", file_path)
+                return None
+            return data
+        except Exception as e: # pylint:disable = broad-exception-caught
+            logger.error("failed to get oss json object %s: %s", file_path, e)
             return None
 
 

@@ -20,13 +20,13 @@
 E-HPC INSTANT 同地域 VPC 使用：
 
 ```bash
-IMAGE='crpi-y6a776c9l4k3agmh-vpc.cn-hongkong.personal.cr.aliyuncs.com/kawaru/sxo:sha-4894e5c6ae1ec9dbb11b2bb127d75e81b54d5a8e'
+IMAGE='crpi-y6a776c9l4k3agmh-vpc.cn-hongkong.personal.cr.aliyuncs.com/kawaru/sxo:sha-da52b5ec334bbcc8cf0e4b385ee67f36a885905f'
 ```
 
 本地或公网环境使用：
 
 ```bash
-IMAGE='crpi-y6a776c9l4k3agmh.cn-hongkong.personal.cr.aliyuncs.com/kawaru/sxo:sha-4894e5c6ae1ec9dbb11b2bb127d75e81b54d5a8e'
+IMAGE='crpi-y6a776c9l4k3agmh.cn-hongkong.personal.cr.aliyuncs.com/kawaru/sxo:sha-da52b5ec334bbcc8cf0e4b385ee67f36a885905f'
 ```
 
 在 `Container.ImageRegistryOptions` 配置私有仓库的镜像拉取凭证。运行环境为 `linux/amd64`，CPU 需兼容 `x86-64-v3`（AVX2）。镜像以 UID `10001` 运行，工作目录需允许该用户写入，系统盘需容纳输入、输出及中间文件。
@@ -94,7 +94,7 @@ endpoint 必须在容器网络中可达；在 VPC 外运行时应使用对应公
 | `ALGORITHM_FC_CALLBACK_URL` | 预处理 | 完整回调 URL；不设则不回调。主服务路由为 `/callback/algorithm_callback` |
 | `CLUSTERING_FC_CALLBACK_URL` | UMAP | 完整回调 URL；不设则不回调。主服务路由为 `/callback/clustering_callback` |
 | `CALLBACK_TOKEN` | 全部 | 回调请求头 `X-FC-Token` 的值，接主服务时须与其 `FC_CALLBACK_TOKEN` 一致 |
-| `MEMORY_LIMIT_MB` | UMAP | 实际申请的内存，单位 MiB，例如 8 GiB 填 `8192`。建议显式注入；未设时读取 cgroup 配额，读不到按 `2048` 处理 |
+| `MEMORY_LIMIT_MB` | Zarr UMAP、上传后预览 feature 模式 | 实际申请的内存，单位 MiB，例如 8 GiB 填 `8192`。建议显式注入；未设时读取 cgroup 配额，读不到按 `2048` 处理 |
 | `UMAP_FULL_MATRIX_MB` | UMAP | 拟合矩阵预算，单位 MiB；正整数时覆盖自动预算，未设或非正值时按内存自动计算。不是容器总内存限制，通常无需设置 |
 | `OSS_DOWNLOAD_EXCLUDE_ARRAYS` | UMAP | 默认 `ion_image/intensity`，跳过该数组的数据块以减少下载，仍保留元数据。逗号分隔多个数组路径；设为空字符串则完整下载 |
 
@@ -148,8 +148,8 @@ docker run --rm --env-file job.env "$IMAGE" \
 
 | 模式 / 输入 | 图片目录内的输出 |
 | --- | --- |
-| `feature`，continuous 数据 | `preview.jpg` 为 UMAP，`preview_2.jpg` 为 TIC，`preview_3.jpg` 为随机离子图 |
-| `feature`，非 continuous 数据 | 降级仅生成 TIC `preview.jpg` |
+| `feature`，continuous 且内存预算支持拟合至少 10% 谱（不少于 5 条） | `preview.jpg` 为 UMAP，`preview_2.jpg` 为 TIC，`preview_3.jpg` 为随机离子图 |
+| `feature`，其余情况 | 降级仅生成 TIC `preview.jpg` |
 | `tic`，任意支持的 imzML 数据 | 仅生成 TIC `preview.jpg` |
 
 feature 模式的 UMAP 固定抽样 10% 的谱拟合，再映射全部谱生成预览图；需按数据量分配内存，不使用 Zarr UMAP 的自动内存预算。
@@ -280,13 +280,15 @@ Zarr UMAP：hpc-clustering/<run_id>/manifest.json
 
 四个任务按 `ehpc.tasks.<任务>.type` 分两类，各用 `ehpc.strategies.<type>` 的一组参数；候选核数、内存比和单价在 `ehpc.base`。不钉 InstanceTypes，由 INSTANT 按 Cores/Memory 自选规格。
 
-数据量 D：计算型 = 输入字节数（imzML+ibd），内存型 = 源 zarr 字节数 / `zarr_per_matrix`。系统盘 = `ceil(max(system_disk_min, system_disk_ratio × D))`，三类计算任务是输入 + 输出，聚类正好等于 zarr 大小。
+两个数据量：
+- 系统盘的数据量 D：计算型 = 输入字节数（imzML+ibd），内存型 = 源 zarr 字节数 / `zarr_per_matrix`。系统盘 = `ceil(max(system_disk_min, system_disk_ratio × D))`，三类计算任务是输入 + 输出，聚类正好等于 zarr 大小。
+- 内存型的内存依据是**完整 float32 矩阵** `N × P × 4`：N 取 `axes/coordinates/zarr.json` 的 `shape[0]`，P 取 `axes/mz/zarr.json` 的 `shape[0]`，由后端在提交前读取；读不到直接报错，不提交作业。
 
 ### 计算型（原始转换、上传后预览、预处理）
 
 ```text
 每级 = (范围上限 − 下限) / 最大核数 × 2          # 0–200、16 核 → 25 GiB
-核数 = 2 × clamp(ceil(D / 每级), 1, 4)           # 2 / 4 / 6 / 8 核，超出范围只封顶
+核数 = min(8, max(4, 2 × ceil(D / 每级)))        # 4 / 6 / 8 核，起步 4 核，超出范围只封顶
 内存 = 核数 × memory_ratios 最小值                 # 1 GiB / 核
 ```
 
@@ -294,31 +296,32 @@ Zarr UMAP：hpc-clustering/<run_id>/manifest.json
 
 ### 内存型（Zarr UMAP）
 
-先用镜像的预算公式算每个内存规格能 100% 采样的 zarr 上限：
+先用镜像的预算公式算每个内存规格能 100% 采样的矩阵上限：
 
 ```text
-可全量采样的 zarr(MiB) = zarr_per_matrix × floor((内存 MiB × budget_usable_ratio − budget_overhead_mib) / budget_mib_per_matrix_mib)
+可全量采样的矩阵(MiB) = floor((内存 MiB × budget_usable_ratio − budget_overhead_mib) / budget_mib_per_matrix_mib)
 ```
 
-再在 `核数 × 内存比` 的组合里筛出够全量采样的，按 `核数 × cpu_price + 内存 × memory_price` 取总价最低，同价取核多的；都不够（zarr 超过约 41 GiB）用最大配置 16 核 / 128G，由镜像按 `MEMORY_LIMIT_MB` 自动抽样。预算常量随镜像版本同步。
+再在 `核数 × 内存比` 的组合里筛出够全量采样的，按 `核数 × cpu_price + 内存 × memory_price` 取总价最低，同价取核多的；都不够（矩阵超过 43.01 GiB）用最大配置 16 核 / 128G，由镜像按 `MEMORY_LIMIT_MB` 自动抽样。预算常量随镜像版本同步。
 
-单价相等时的结果：
+单价相等时的典型结果（按矩阵大小；zarr 约为矩阵的 2 倍；区间边界按预算公式连续变化）：
 
-| zarr (GiB) | 资源 | 全量采样 |
+| 矩阵 (GiB) | 资源 | 全量采样 |
 | ---: | --- | --- |
-| 1 | 2 核 / 4G | 是 |
-| 2 | 2 核 / 8G | 是 |
+| ≤2 | 2 核 / 8G | 是 |
 | 4 | 2 核 / 16G | 是 |
-| 8 | 4 核 / 32G | 是 |
+| 8–10 | 4 核 / 32G | 是 |
+| 12 | 10 核 / 40G | 是 |
 | 16 | 14 核 / 56G | 是 |
 | 20 | 8 核 / 64G | 是 |
-| 32–36 | 14 核 / 112G | 是 |
-| 37–41 | 16 核 / 128G | 是 |
-| >41 | 16 核 / 128G | 否，镜像抽样 |
+| 24 | 12 核 / 72G | 是 |
+| 32 | 12 核 / 96G | 是 |
+| 40–43 | 16 核 / 128G | 是 |
+| >43 | 16 核 / 128G | 否，镜像抽样 |
 
 ### 后端实现
 
-`models/config_models.py` 的 `EhpcBaseSettings` / `EhpcStrategySettings`，`tools/ehpc_client.py` 的 `compute_resources` / `zarr_budget_mib` / `memory_resources` / `plan_resources`；启动时校验每个任务的 `type` 在 `strategies` 里有对应参数。
+`models/config_models.py` 的 `EhpcBaseSettings` / `EhpcStrategySettings`，`tools/ehpc_client.py` 的 `compute_resources` / `matrix_budget_mib` / `memory_resources` / `plan_resources`，`api_services/processing_service.py` 的 `get_zarr_matrix_bytes`；启动时校验每个任务的 `type` 在 `strategies` 里有对应参数。载荷 `matrix_bytes` 缺失（旧版排队载荷）时回退 `zarr / zarr_per_matrix` 估算并告警。
 
 ## 通用策略：
 

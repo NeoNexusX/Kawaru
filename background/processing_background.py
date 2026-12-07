@@ -61,7 +61,7 @@ _EHPC_SUBMITTERS = {
 # .env 补 token；事件体由入队载荷剔除 _FC_HIDDEN_KWARGS 得到。
 _FC_ENDPOINTS: dict[str, tuple[str | None, str | None, float | int | None]] = {}
 
-# EHPC 会注入容器环境变量 INPUT_SIZE_BYTES（算资源之外也下发）；
+# EHPC 的 input_bytes 只用于后端算资源（容器不再接收 INPUT_SIZE_BYTES）；
 # FC 事件体不透出，将来 FC 任务需要时再移出。
 _FC_HIDDEN_KWARGS = ("input_bytes",)
 

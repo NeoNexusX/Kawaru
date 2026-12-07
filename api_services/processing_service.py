@@ -44,6 +44,7 @@ from exceptions.experiment_exceptions import (
 )
 from tools import utc_time
 from tools.logger import get_logger
+from storage.oss.oss_storage import OssStorage
 
 logger = get_logger("api_services.processing_service")
 
@@ -402,6 +403,27 @@ async def validate_clustering_request(
         return run_record
 
     return run_record
+
+
+async def get_zarr_matrix_bytes(source_zarr_path: str) -> int:
+    """读源 zarr 元数据，返回完整 float32 矩阵字节数（N × P × 4）。
+
+    最新镜像按同一个矩阵大小做 UMAP 拟合预算（而不是 zarr 总大小），
+    所以内存型选档用这个值；zarr 总大小仍用于输入上限和系统盘计算。
+    元数据缺失/不可读时直接报错：镜像自己也要读这两个文件，提前拦掉省一次计费作业。
+    """
+    root = source_zarr_path.rstrip("/")
+    lengths: list[int] = []
+    for axis in ("coordinates", "mz"):
+        data = await OssStorage.get_json_object(f"{root}/axes/{axis}/zarr.json")
+        shape = (data or {}).get("shape")
+        if (not isinstance(shape, list) or not shape
+                or not isinstance(shape[0], int) or shape[0] <= 0):
+            logger.warning("zarr axis metadata unavailable path=%s axis=%s",
+                           source_zarr_path, axis)
+            raise invalid_process_request_exception
+        lengths.append(shape[0])
+    return lengths[0] * lengths[1] * 4
 
 
 async def get_origin_for_processing(

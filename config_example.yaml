@@ -123,9 +123,9 @@ oss:
 #   FC_CALLBACK_TOKEN                          callback_enabled=true 时下发给容器的回调鉴权 token
 ehpc:
   region: cn-hongkong               # 作业地域：INSTANT 服务、交换机/安全组、OSS 内网 endpoint 必须同地域
-  # 容器镜像。建议固定 digest（:tag 会漂移）；与 ACR 同地域可改用 -vpc 内网域名（免公网流量），
-  # 跨地域拉取必须用公网地址，不能带 -vpc
-  image: "crpi-<instance-id>.cn-hongkong.personal.cr.aliyuncs.com/kawaru/sxo@sha256:<digest>"
+  # 容器镜像。按提交 sha 打标签（:sha-<commit>）便于审计且不易漂移；也可改用 digest。
+  # 与 ACR 同地域可改用 -vpc 内网域名（免公网流量），跨地域拉取必须用公网地址，不能带 -vpc
+  image: "crpi-<instance-id>.cn-hongkong.personal.cr.aliyuncs.com/kawaru/sxo:sha-<commit>"
   private_registry: true            # 镜像仓库需要认证；true 时读取 .env 的 ACR_PULL_USERNAME/PASSWORD
   vswitch_id: vsw-<replace>         # 作业弹性网卡挂载的交换机（VPC 子网）；决定作业落在哪个可用区、能用到哪些规格的库存，需与 region 同地域
   security_group_id: sg-<replace>   # 作业网卡的安全组，需与交换机同 VPC；回调用公网出口，出方向需放行后端回调端口
@@ -142,19 +142,19 @@ ehpc:
     cpu_price: 1               # 内存型按「核 × cpu_price + 内存 × memory_price」取总价最低；两者相等即按核 + 内存总量最小选
     memory_price: 1
   strategies:
-    compute:                   # 原始转换 / 上传后预览 / 预处理：按范围线性分核（0–200 → 每 25 GiB 升 2 核，封顶 8 核），内存 = 核数 × 最小比例
+    compute:                   # 原始转换 / 上传后预览 / 预处理：按范围线性分核（0–200 → 每 25 GiB 升一级，起步 4 核、封顶 8 核），内存 = 核数 × 最小比例
       input_range_gib: [0, 200]
       system_disk_min: 100     # 系统盘 = ceil(max(min, ratio × D))，D = imzML+ibd 大小（输入 + 输出都落盘）
       system_disk_ratio: 2
-    memory:                    # Zarr UMAP：100% 采样前提下总价最低的组合，都不够则最大配置（镜像自动抽样）；D = zarr / zarr_per_matrix
-      input_range_gib: [0, 40] # 最大配置（16 核 × 8 = 128G）能全量采样的 zarr 范围
+    memory:                    # Zarr UMAP：按完整矩阵（N × P × 4）在 100% 采样前提下选总价最低的组合，都不够则最大配置（镜像自动抽样）
+      input_range_gib: [0, 40] # 说明性范围；最大配置 16 核 × 8 = 128G 能全量采样的矩阵约 43 GiB
       system_disk_min: 100
-      system_disk_ratio: 2
-      # 以下为镜像的 UMAP 内存预算常量：可全量采样的 zarr(MiB) = zarr_per_matrix × floor((内存 MiB × usable − overhead) / per_matrix)，随镜像版本同步
-      budget_usable_ratio: 0.85
-      budget_overhead_mib: 815
-      budget_mib_per_matrix_mib: 5.2
-      zarr_per_matrix: 2
+      system_disk_ratio: 2     # 系统盘 D = zarr / zarr_per_matrix（下载源 zarr 落盘）
+      # 以下为镜像的 UMAP 拟合矩阵预算常量（实测拟合版）：可全量采样的矩阵(MiB) = floor((内存 MiB × usable − overhead) / per_matrix)，随镜像版本同步
+      budget_usable_ratio: 0.95
+      budget_overhead_mib: 1200
+      budget_mib_per_matrix_mib: 2.8
+      zarr_per_matrix: 2    # 只用于系统盘 D 和 matrix_bytes 缺失时的估算
   tasks:
     raw_convert:
       type: compute            # 资源策略类别：compute / memory，须在 strategies 里有同名参数
