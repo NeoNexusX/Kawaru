@@ -42,7 +42,6 @@ def _config(**overrides):
         vswitch_id="vsw-1",
         security_group_id="sg-1",
         enable_external_ip=True,
-        fallback_any_type=True,
         base=_base(),
         strategies={"compute": _strategy(), "memory": _strategy(input_range_gib=[0, 40])},
         tasks={"algorithm": _task()},
@@ -55,7 +54,6 @@ def _build(config=None, task=None, args=None, extra_env=None, task_name="algorit
     # _build_request 接收的是算好的 resources（plan_resources 的返回形态）
     resources = SimpleNamespace(
         cores=4, memory_gib=8, system_disk_gib=100,
-        instance_types=[], fallback_any_type=True,
     )
     return ehpc._build_request(
         config or _config(), task_name, task or _task(), resources=resources, target_id=7,
@@ -222,13 +220,12 @@ async def test_env_excludes_input_size_bytes(monkeypatch):
                                         sts_duration_seconds=3600))
     monkeypatch.setattr(ehpc, "plan_resources", lambda *_: SimpleNamespace(
         cores=4, memory_gib=8, system_disk_gib=100,
-        instance_types=[], fallback_any_type=True,
     ))
     monkeypatch.setattr(ehpc, "_assume_role", fake_assume_role)
     monkeypatch.setattr(ehpc, "_create_job", fake_create_job)
 
     await ehpc.submit_clustering_job(run_id=7, source_zarr_path="processed/run_7.zarr",
-                                     input_bytes=123)
+                                     input_bytes=123, matrix_bytes=2 * 2**30)
 
     container = captured["Tasks"][0]["TaskSpec"]["TaskExecutor"][0]["Container"]
     env = {item["Name"]: item["Value"] for item in container["EnvironmentVars"]}
@@ -319,7 +316,6 @@ class TestPlanResources:
     def test_compute_disk_is_input_plus_output(self):
         chosen = ehpc.plan_resources(_config(), _task(), 120 * 2**30)
         assert (chosen.cores, chosen.memory_gib, chosen.system_disk_gib) == (8, 8, 240)
-        assert chosen.instance_types == [] and chosen.fallback_any_type is True
 
     def test_memory_disk_is_zarr_size(self):
         chosen = ehpc.plan_resources(_config(), _task(type="memory"), 300 * 2**30,
@@ -327,11 +323,10 @@ class TestPlanResources:
         # 盘 D = 150 GiB → 300；内存按 20 GiB 矩阵：64G 才够全量采样
         assert (chosen.cores, chosen.memory_gib, chosen.system_disk_gib) == (8, 64, 300)
 
-    def test_memory_falls_back_to_zarr_estimate(self):
-        # 旧载荷没有 matrix_bytes：按 zarr / 2 估算（20 GiB zarr → 10 GiB 矩阵 → 32G 内存）
-        chosen = ehpc.plan_resources(_config(), _task(type="memory"), 20 * 2**30,
-                                     matrix_bytes=None)
-        assert (chosen.cores, chosen.memory_gib, chosen.system_disk_gib) == (4, 32, 100)
+    def test_memory_requires_matrix_bytes(self):
+        # 不再兼容旧载荷：内存型缺少完整矩阵大小时直接报错
+        with pytest.raises(ValueError, match="matrix_bytes"):
+            ehpc.plan_resources(_config(), _task(type="memory"), 20 * 2**30)
 
     def test_disk_floor_and_missing_input(self):
         chosen = ehpc.plan_resources(_config(), _task(), 2 * 2**30)
@@ -390,7 +385,6 @@ def test_build_request_uses_chosen_resources():
     """_build_request 用传入的 resources（算好的结果），不是配置里的固定值。"""
     chosen = SimpleNamespace(
         cores=4, memory_gib=4, system_disk_gib=40,
-        instance_types=["ecs.c9a.xlarge"], fallback_any_type=True,
     )
     request = ehpc._build_request(
         _config(), "algorithm", _task(), resources=chosen, target_id=7,
@@ -401,4 +395,4 @@ def test_build_request_uses_chosen_resources():
     resource = request["Tasks"][0]["TaskSpec"]["Resource"]
     assert resource["Cores"] == 4 and resource["Memory"] == 4
     assert resource["Disks"] == [{"Type": "System", "Size": 40}]
-    assert resource["InstanceTypes"] == ["ecs.c9a.xlarge"]
+    assert "InstanceTypes" not in resource

@@ -410,7 +410,8 @@ async def get_zarr_matrix_bytes(source_zarr_path: str) -> int:
 
     最新镜像按同一个矩阵大小做 UMAP 拟合预算（而不是 zarr 总大小），
     所以内存型选档用这个值；zarr 总大小仍用于输入上限和系统盘计算。
-    元数据缺失/不可读时直接报错：镜像自己也要读这两个文件，提前拦掉省一次计费作业。
+    元数据缺失/非法时返回 400；OSS 超时/服务端故障由存储层抛 5xx，
+    不把瞬时故障伪装成客户端错误。镜像自己也要读这两个文件，提前拦掉省一次计费作业。
     """
     root = source_zarr_path.rstrip("/")
     lengths: list[int] = []

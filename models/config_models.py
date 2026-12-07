@@ -260,18 +260,21 @@ class EhpcStrategySettings(BaseModel):
     预算常量（budget_*）随镜像版本同步。
     """
     model_config = ConfigDict(extra="forbid")
-    input_range_gib: tuple[float, float] = Field(description="[最小, 最大] 输入范围（GiB）；计算型按范围线性分核，内存型仅作说明性范围")
+    input_range_gib: tuple[float, float] | None = Field(
+        default=None,
+        description="[最小, 最大] 输入范围（GiB）；计算型必填，内存型不使用",
+    )
     system_disk_min: int = Field(default=100, ge=10, description="系统盘下限（GiB）")
     system_disk_ratio: float = Field(default=2.0, gt=0, description="系统盘 = ratio × D（输入 + 输出都落盘）")
     budget_usable_ratio: float = Field(default=0.95, gt=0, le=1, description="可用内存比例（镜像实测拟合）")
     budget_overhead_mib: float = Field(default=1200, ge=0, description="固定开销（MiB，镜像实测拟合）")
     budget_mib_per_matrix_mib: float = Field(default=2.8, gt=0, description="每 MiB 未压缩矩阵占用的内存（MiB，镜像实测拟合）")
-    zarr_per_matrix: float = Field(default=2.0, gt=0, description="zarr 双份存储：仅用于系统盘 D 与 matrix_bytes 缺失时的估算，内存选档直接用矩阵大小")
+    zarr_per_matrix: float = Field(default=2.0, gt=0, description="zarr 双份存储：仅用于系统盘 D 估算；内存选档直接用 matrix_bytes")
 
     @field_validator("input_range_gib")
     @classmethod
-    def _range_ordered(cls, value: tuple[float, float]) -> tuple[float, float]:
-        if value[0] >= value[1]:
+    def _range_ordered(cls, value: tuple[float, float] | None) -> tuple[float, float] | None:
+        if value is not None and value[0] >= value[1]:
             raise ValueError("input_range_gib must be [min, max] with min < max")
         return value
 
@@ -310,7 +313,7 @@ class EhpcSettings(BaseModel):
     """
     model_config = ConfigDict(extra="forbid")
     region: str = Field(default="cn-hangzhou", description="INSTANT/OSS/VPC 所在地域")
-    image: str = Field(default="", description="任务镜像地址（所有任务共用，建议固定 digest）")
+    image: str = Field(default="", description="任务镜像地址（所有任务共用，建议固定 digest 或不可变 tag）")
     private_registry: bool = Field(default=True, description="镜像仓库是否需要认证")
     vswitch_id: str = Field(default="", description="VPC 交换机 ID")
     security_group_id: str = Field(default="", description="作业安全组 ID")
@@ -320,9 +323,7 @@ class EhpcSettings(BaseModel):
     # 下发给作业容器的 STS 凭证有效期：需 ≤ RAM 角色「最大会话时长」
     # （角色默认上限 3600；要超过 3600 须先在 RAM 控制台调高角色上限，上限 43200=12h）
     sts_duration_seconds: int = Field(default=10800, ge=900, le=43200, description="STS 有效期（秒），上限 43200=12 小时")
-    # 资源不钉规格（InstanceTypes 留空由 INSTANT 按 Cores/Memory 自选），本开关只在
-    # 将来重新钉规格时生效：售罄（SoldOut）时去掉 InstanceTypes 重提一次
-    fallback_any_type: bool = Field(default=True, description="规格售罄时去掉 InstanceTypes 重提一次")
+    # 资源不钉规格（InstanceTypes 留空由 INSTANT 按 Cores/Memory 自选）
     base: EhpcBaseSettings = Field(description="两类策略共用的候选核数、内存比与单价")
     # 不设默认值：缺 strategies 时报错指向配置本身，而不是某个任务提交时才 KeyError
     strategies: dict[EhpcTaskType, EhpcStrategySettings] = Field(

@@ -98,15 +98,13 @@ ehpc:
   image: registry.example.invalid/kawaru/sxo:ci
   vswitch_id: vsw-ci-placeholder
   security_group_id: sg-ci-placeholder
-  fallback_any_type: true
   base:
     cpu_levels: [2, 4, 8]
     memory_ratios: [1, 2]
   strategies:
     compute:
       input_range_gib: [0, 200]
-    memory:
-      input_range_gib: [0, 40]
+    memory: {}
   tasks:
     raw_convert:
       type: compute

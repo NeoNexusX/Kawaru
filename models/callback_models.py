@@ -26,7 +26,7 @@ class AlgorithmCallback(BaseModel):
     output_size: int | None = None
     error_type: str | None = None
     error_message: str | None = None
-    # 镜像每次执行生成的标识：同一 run 重跑时用于核对是哪一次的结果
+    # 镜像每次执行生成的标识：随回调写入日志，便于关联同一 run 的多次执行
     attempt_id: str | None = None
 
 

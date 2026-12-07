@@ -118,8 +118,19 @@ class OssStorage:
 
     @staticmethod
     async def get_json_object(file_path: str) -> dict | None:
-        """读取 OSS 上的小 JSON 对象（zarr 元数据等）；不存在/超时/解析失败返回 None。"""
-        return await _wait_bounded(_get_json_object(file_path), None, "get oss json object", file_path)
+        """读取 OSS 上的小 JSON 对象（zarr 元数据等）。
+
+        仅“对象不存在 / JSON 非法”返回 None（调用方按 400 处理）；
+        超时抛 504，其他 OSS/网络错误原样上抛，避免把瞬时故障误报成客户端错误。
+        """
+        try:
+            return await asyncio.wait_for(
+                _get_json_object(file_path), timeout=OSS_DEFAULT_TIMEOUT_SECONDS,
+            )
+        except asyncio.TimeoutError as exc:
+            logger.error("get oss json object timed out after %ss: %s",
+                         OSS_DEFAULT_TIMEOUT_SECONDS, file_path)
+            raise oss_timeout_exception from exc
 
     @staticmethod
     async def delete_file(file_path: str | list[str]) -> bool | None:
@@ -315,32 +326,46 @@ async def _head_object_size(file_path: str) -> int | None:
             return None
 
 
-async def _get_json_object(file_path: str) -> dict | None:
-    """读取 OSS 上的小 JSON 对象（如 zarr 元数据）；不存在/解析失败返回 None。
+def _is_oss_not_found(exc: Exception) -> bool:
+    """判断 OSS 异常链是否为“对象不存在”（404 / NoSuchKey）。"""
+    current: object = exc
+    for _ in range(3):
+        if (getattr(current, "status_code", None) in (404, "404")
+                or getattr(current, "code", None) in ("NoSuchKey", "NoSuchObject")):
+            return True
+        unwrap = getattr(current, "unwrap", None)
+        if not callable(unwrap):
+            break
+        current = unwrap()
+    return "NoSuchKey" in str(exc) or "NoSuchObject" in str(exc)
 
+
+async def _get_json_object(file_path: str) -> dict | None:
+    """读取 OSS 上的小 JSON 对象（如 zarr 元数据）。
+
+    只有“对象不存在 / JSON 非法”返回 None；超时、网络与服务端错误向上抛，
+    由调用方区分 4xx 数据错误与 5xx 服务错误。
     只用于元数据级别的对象（几百字节），body 一次性读出，不走中转的流式路径。
     """
     async with create_oss_client_context() as oss_client:
+        if not OSS_BUCKET_NAME:
+            raise ValueError("oss bucket name not set")
         try:
-            if oss_client is None:
-                logger.error("oss client create failed")
-                return None
-            if not OSS_BUCKET_NAME:
-                logger.error("oss bucket name not set")
-                return None
             req = GetObjectRequest(bucket=OSS_BUCKET_NAME, key=file_path) # type: ignore
             res = await oss_client.get_object(req)
-            if res.status_code != 200:
-                logger.warning("oss json object %s not found", file_path)
-                return None
             data = json.loads((await res.body.read()).decode("utf-8")) # type: ignore
             if not isinstance(data, dict):
                 logger.warning("oss json object %s is not a JSON object", file_path)
                 return None
             return data
-        except Exception as e: # pylint:disable = broad-exception-caught
-            logger.error("failed to get oss json object %s: %s", file_path, e)
+        except (json.JSONDecodeError, UnicodeDecodeError) as e:
+            logger.warning("oss json object %s is not valid utf-8 json: %s", file_path, e)
             return None
+        except Exception as e: # pylint:disable = broad-exception-caught
+            if _is_oss_not_found(e):
+                logger.warning("oss json object %s not found: %s", file_path, e)
+                return None
+            raise
 
 
 async def _assume_role(policy: dict, role_session_name: str,

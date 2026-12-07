@@ -123,7 +123,7 @@ oss:
 #   FC_CALLBACK_TOKEN                          callback_enabled=true 时下发给容器的回调鉴权 token
 ehpc:
   region: cn-hongkong               # 作业地域：INSTANT 服务、交换机/安全组、OSS 内网 endpoint 必须同地域
-  # 容器镜像。按提交 sha 打标签（:sha-<commit>）便于审计且不易漂移；也可改用 digest。
+  # 容器镜像。生产建议固定 digest（不可变）；使用 :sha-<commit> 标签时须保证只推送不覆盖。
   # 与 ACR 同地域可改用 -vpc 内网域名（免公网流量），跨地域拉取必须用公网地址，不能带 -vpc
   image: "crpi-<instance-id>.cn-hongkong.personal.cr.aliyuncs.com/kawaru/sxo:sha-<commit>"
   private_registry: true            # 镜像仓库需要认证；true 时读取 .env 的 ACR_PULL_USERNAME/PASSWORD
@@ -135,7 +135,6 @@ ehpc:
   sts_duration_seconds: 10800       # 下发给容器的 STS 临时凭证有效期（秒），需 ≤ RAM 角色最大会话时长，上限 43200
   # 资源策略：任务按 type 分两类（compute / memory），各用 ehpc.strategies 里的一组参数；
   # 不钉 InstanceTypes，由 INSTANT 按 Cores/Memory 自选规格
-  fallback_any_type: true     # 仅在重新钉规格时生效：售罄（SoldOut）时去掉 InstanceTypes 重提一次
   base:
     cpu_levels: [2, 4, 6, 8, 10, 12, 14, 16]   # 候选核数
     memory_ratios: [1, 2, 4, 6, 8]             # 候选「内存 = 核数 × 比例（GiB/核）」
@@ -147,14 +146,13 @@ ehpc:
       system_disk_min: 100     # 系统盘 = ceil(max(min, ratio × D))，D = imzML+ibd 大小（输入 + 输出都落盘）
       system_disk_ratio: 2
     memory:                    # Zarr UMAP：按完整矩阵（N × P × 4）在 100% 采样前提下选总价最低的组合，都不够则最大配置（镜像自动抽样）
-      input_range_gib: [0, 40] # 说明性范围；最大配置 16 核 × 8 = 128G 能全量采样的矩阵约 43 GiB
       system_disk_min: 100
       system_disk_ratio: 2     # 系统盘 D = zarr / zarr_per_matrix（下载源 zarr 落盘）
       # 以下为镜像的 UMAP 拟合矩阵预算常量（实测拟合版）：可全量采样的矩阵(MiB) = floor((内存 MiB × usable − overhead) / per_matrix)，随镜像版本同步
       budget_usable_ratio: 0.95
       budget_overhead_mib: 1200
       budget_mib_per_matrix_mib: 2.8
-      zarr_per_matrix: 2    # 只用于系统盘 D 和 matrix_bytes 缺失时的估算
+      zarr_per_matrix: 2    # 只用于系统盘 D 估算
   tasks:
     raw_convert:
       type: compute            # 资源策略类别：compute / memory，须在 strategies 里有同名参数

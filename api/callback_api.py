@@ -493,8 +493,12 @@ async def clustering_callback(
             )
             raise invalid_process_request_exception
 
-        # 处理失败
+        # 处理失败：仅 PROCESSING 在途时落 FAILED，终态不被迟到/重复失败回调覆盖
         if not is_success:
+            if run_record.clustering_status != ProcessingStatus.PROCESSING:
+                logger.info("clustering callback duplicate failure run_id=%s status=%s, skip",
+                            run_id, run_record.clustering_status)
+                return run_record
             await mark_clustering_run(
                 async_session, run_record,
                 status=ProcessingStatus.FAILED,

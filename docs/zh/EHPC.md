@@ -100,7 +100,7 @@ endpoint 必须在容器网络中可达；在 VPC 外运行时应使用对应公
 
 原始转换、上传后预览和预处理使用本次执行独占的下级目录，例如 `processed/123.zarr` 或 `images/123`。输入和 manifest 应位于输出目录之外。Zarr UMAP 直接写回源 Zarr，同一个源 Zarr 同时只允许一个作业写入。
 
-超时默认值和失败清理细节见 [HPC 超时与资源回收策略](timeout-strategy-review.md)。
+超时默认值和失败清理细节以镜像说明为准。
 
 ## 3. 原始转换命令
 
@@ -227,13 +227,16 @@ Zarr UMAP：hpc-clustering/<run_id>/manifest.json
 | 退出码 | 含义 |
 | --- | --- |
 | `0` | 输出与成功 manifest 已提交，后续回调或退出异常记入日志 |
+| `1` | 容器内未预期崩溃 |
 | `2` | 输入读取、计算或发布失败（IO 超时见 `124`），终态 manifest 可能未写入 |
 | `3` | 输出完整，但 manifest 上传失败或超时未确认；保留输出，需核对本次 manifest，不能直接重算或删除 |
 | `64` | 参数、配置 JSON 或必填环境变量校验失败 |
 | `124` | 下载、数据上传等外层 IO 超时，业务未完成 |
+| `127` | 命令或可执行文件未找到 |
 | `130` / `143` | 分别收到 `SIGINT` / `SIGTERM`，结合平台终态和已有 manifest 核对取消后的结果 |
+| `137` | 被 `SIGKILL`（常见于 OOM），结合平台终态核对 |
 
-关闭整单自动重试。缺少 manifest 或准备重跑时，先通过 `JobId` 核对平台终态，再查看容器日志和 OSS 输出。
+上表退出码命中后不再重试；未列出的异常退出码仍可能按 `RetryCount=1` 重试一次。缺少 manifest 或准备重跑时，先通过 `JobId` 核对平台终态，再查看容器日志和 OSS 输出。
 
 配置回调 URL 后，脚本 POST JSON，并附带 `X-FC-Token` 请求头：
 
@@ -250,31 +253,6 @@ Zarr UMAP：hpc-clustering/<run_id>/manifest.json
 
 
 # HPC 作业规格
-
-## 原始转换、上传后预览、预处理
-
-| 输入大小（GiB） | ECS 型号 | vCPU（核） | 内存（GiB） | 系统盘范围（GiB） |
-| --- | --- | ---: | ---: | ---: |
-| ≤2 | `ecs.c9a.large` / `ecs.c9ae.large` | 2 | 4 | 100 |
-| >2 且 ≤20 | `ecs.c9a.xlarge` / `ecs.c9ae.xlarge` | 4 | 8 | 100 |
-| >20 且 ≤40 | `ecs.c9a.2xlarge` / `ecs.c9ae.2xlarge` | 8 | 16 | 100 |
-| >40 且 ≤80 | `ecs.c9a.2xlarge` / `ecs.c9ae.2xlarge` | 8 | 16 | 100–160 |
-| >80 且 ≤120 | `ecs.c9a.4xlarge` / `ecs.c9ae.4xlarge` | 16 | 32 | 161–240 |
-| >120 且 ≤160 | `ecs.c9a.4xlarge` / `ecs.c9ae.4xlarge` | 16 | 32 | 241–320 |
-| >160 且 ≤200 | `ecs.c9a.4xlarge` / `ecs.c9ae.4xlarge` | 16 | 32 | 321–400 |
-
-## Zarr UMAP
-
-| 输入大小（GiB） | ECS 型号 | vCPU（核） | 内存（GiB） | 系统盘范围（GiB） |
-| --- | --- | ---: | ---: | ---: |
-| ≤8 | `ecs.c9a.xlarge` / `ecs.c9ae.xlarge` | 4 | 8 | 100 |
-| >8 且 ≤20 | `ecs.c9a.2xlarge` / `ecs.c9ae.2xlarge` | 8 | 16 | 100 |
-| >20 且 ≤40 | `ecs.c9a.4xlarge` / `ecs.c9ae.4xlarge` | 16 | 32 | 100 |
-| >40 且 ≤80 | `ecs.c9a.4xlarge` / `ecs.c9ae.4xlarge` | 16 | 32 | 100–160 |
-| >80 且 ≤120 | `ecs.c9a.4xlarge` / `ecs.c9ae.4xlarge` | 16 | 32 | 161–240 |
-| >120 且 ≤160 | `ecs.c9a.8xlarge` / `ecs.c9ae.8xlarge` | 32 | 64 | 241–320 |
-| >160 且 ≤200 | `ecs.c9a.8xlarge` / `ecs.c9ae.8xlarge` | 32 | 64 | 321–400 |
-
 
 ## 资源策略（已实现）
 
@@ -308,7 +286,8 @@ Zarr UMAP：hpc-clustering/<run_id>/manifest.json
 
 | 矩阵 (GiB) | 资源 | 全量采样 |
 | ---: | --- | --- |
-| ≤2 | 2 核 / 8G | 是 |
+| ≤0.9 | 2 核 / 4G | 是 |
+| 0.9–2 | 2 核 / 8G | 是 |
 | 4 | 2 核 / 16G | 是 |
 | 8–10 | 4 核 / 32G | 是 |
 | 12 | 10 核 / 40G | 是 |
@@ -321,98 +300,4 @@ Zarr UMAP：hpc-clustering/<run_id>/manifest.json
 
 ### 后端实现
 
-`models/config_models.py` 的 `EhpcBaseSettings` / `EhpcStrategySettings`，`tools/ehpc_client.py` 的 `compute_resources` / `matrix_budget_mib` / `memory_resources` / `plan_resources`，`api_services/processing_service.py` 的 `get_zarr_matrix_bytes`；启动时校验每个任务的 `type` 在 `strategies` 里有对应参数。载荷 `matrix_bytes` 缺失（旧版排队载荷）时回退 `zarr / zarr_per_matrix` 估算并告警。
-
-## 通用策略：
-
-D = data_size：最好写一个 get_data_size（） **ibd+imzml size**  **zarr /2**
-
-Disk = ceil(max(100, 2 × D))
-
-## 计算型策略：
-
-SWAP可能不够快？计算瓶颈在不在swap，需要测试batchsize大小对计算速度有无影响
-
-**这个需要测试下**
-
-SWAP尽可能大一点，提高内存效率
-
-```yaml
-ehpc_base:
-  cpu_levels: [2, 4, 6, 8, 10, 12, 14, 16]
-  memory_ratio: [1，2, 4, 6, 8]
- ehpc_strategy:
-   compute:
-     input_range_gib: [0, 200]
-     system_disk_min: 100
-     system_disk_ratio: 2
-   memory:
-     input_range_gib: [0, 40]
-     system_disk_min: 100
-     system_disk_ratio: 2
-   
-```
-
-type分类：
-
-```yaml
-# 在各任务现有配置中增加这个字段
-raw_convert:
-  type: compute
-
-preview:
-  type: compute
-
-algorithm:
-  type: compute
-
-clustering:
-  type: memory
-```
-
-计算型策略
-
-配套函数：
-
-```python
-def get_compute_resouse(x，x_range):
-  	x_range的基本检查 【a大于b】
-    coefficient = (x_max - x_min) / max(config.ehpc_base.cpu_levels)
-    step = math.ceil(x / (coefficient * 2))
-    cpu_cores =2 * max(1, min(4, step))
-    return cpu_cores , cpu_cores*config.ehpc-base.memory_ratio[0]
-```
-
-内存型策略： 
-
-配套函数2:
-
-```python
-def zarr_budget_mib(memory_gib: int) -> int:
-    """节点内存下能 100% 采样的 zarr 上限（MiB）。
-
-    镜像预算按未压缩矩阵算；zarr 双份存储，矩阵约为 zarr 的一半，所以乘 2。
-    """
-    return 2 * max(0, math.floor((memory_gib * 1024 * 0.85 - 815) / 5.2))
-
-def pick_memory_resources(zarr_bytes: int) -> tuple[int, int]:
-	"""
-	100% 采样前提下单价合计最低的 (vCPU, 内存 GiB)；同价取 CPU 多的。
-	超过预算，默认使用最大配置即可
-	"""
-		zarr_mib = zarr_bytes / 2**20
-    candidates = [
-        (round(cpu * cpu_price + cpu * ratio * memory_price, 9), cpu, cpu * ratio)
-        for cpu in cpu_levels
-        for ratio in memory_ratios
-        if zarr_budget_mib(cpu * ratio) >= zarr_mib
-    ]
-    if not candidates:
-        cpu = max(cpu_levels)
-        return cpu, cpu * max(memory_ratios)
-    _, cpu, memory = min(candidates, key=lambda item: (item[0], -item[1]))
-    return cpu, memory
-```
-
-
-
+`models/config_models.py` 的 `EhpcBaseSettings` / `EhpcStrategySettings`，`tools/ehpc_client.py` 的 `compute_resources` / `matrix_budget_mib` / `memory_resources` / `plan_resources`，`api_services/processing_service.py` 的 `get_zarr_matrix_bytes`；启动时校验每个任务的 `type` 在 `strategies` 里有对应参数。`matrix_bytes` 由 API 读取 zarr 元数据后随聚类载荷必填传入。

@@ -197,6 +197,8 @@ def compute_resources(base, strategy, data_gib: float) -> tuple[int, int]:
     范围 0–200、最大核数 16 时每 25 GiB 一级（4/6/8 核，≤50 GiB 都是 4 核）；
     超出范围只封顶不报错。流式读输入、内存靠 swap 兜底，所以内存给得少；swap 是否够快需实测。
     """
+    if strategy.input_range_gib is None:
+        raise ValueError("compute strategy requires input_range_gib")
     lo, hi = strategy.input_range_gib
     gib_per_step = (hi - lo) / max(base.cpu_levels) * 2
     step = math.ceil(max(data_gib, 0) / gib_per_step)
@@ -242,29 +244,22 @@ def plan_resources(config, task, input_bytes: int | None,
 
     系统盘 = ceil(max(system_disk_min, system_disk_ratio × D))，三类计算任务是输入 + 输出，
     聚类 D = zarr / 2 时正好等于 zarr 大小（下载源 zarr 落盘）。
-    聚类内存按 matrix_bytes 选（缺失时回退 zarr / zarr_per_matrix 的旧估算并告警）。
+    聚类内存按 matrix_bytes 选（内存型必填，由 API 层读取 zarr 元数据后随载荷传入）。
     input_bytes 缺失按 0 处理（载荷模型要求必填，这里只是防御）。
     """
     strategy = config.strategies[task.type]
     data_gib = (input_bytes or 0) / 2**30
     if task.type == "memory":
         data_gib /= strategy.zarr_per_matrix
-        basis_bytes = matrix_bytes
-        if basis_bytes is None:
-            basis_bytes = int((input_bytes or 0) / strategy.zarr_per_matrix)
-            logger.warning(
-                "clustering matrix_bytes missing, falling back to zarr/%s estimate",
-                strategy.zarr_per_matrix,
-            )
-        cores, memory_gib = memory_resources(config.base, strategy, basis_bytes)
+        if matrix_bytes is None:
+            raise ValueError("matrix_bytes is required for memory strategy")
+        cores, memory_gib = memory_resources(config.base, strategy, matrix_bytes)
     else:
         cores, memory_gib = compute_resources(config.base, strategy, data_gib)
     return SimpleNamespace(
         cores=cores,
         memory_gib=memory_gib,
         system_disk_gib=math.ceil(max(strategy.system_disk_min, strategy.system_disk_ratio * data_gib)),
-        instance_types=[],
-        fallback_any_type=config.fallback_any_type,
     )
 
 
@@ -314,15 +309,12 @@ def _container_spec(config, task, *, args: list[str], env: dict) -> dict:
 
 
 def _resource_spec(resources) -> dict:
-    """资源定义：核数、内存、系统盘与可选的钉选规格（plan_resources 的结果）。"""
-    resource = {
+    """资源定义：核数、内存与系统盘（plan_resources 的结果）。"""
+    return {
         "Cores": resources.cores,
         "Memory": resources.memory_gib,
         "Disks": [{"Type": "System", "Size": resources.system_disk_gib}],
     }
-    if resources.instance_types:
-        resource["InstanceTypes"] = list(resources.instance_types)
-    return resource
 
 
 def _job_name(task_name: str, target_id: int) -> str:
@@ -405,12 +397,6 @@ def _create_job(region: str, request: dict) -> str:
     return job_id
 
 
-def _sold_out(exc: Exception) -> bool:
-    """规格售罄：请求阶段被拒，服务端保证没有创建作业，可安全重提。"""
-    exc = getattr(exc, "inner_exception", None) or exc
-    return "SoldOut" in str(getattr(exc, "code", None) or "")
-
-
 async def _submit_job(config, task_name: str, *, target_id: int, id_field: str = "run_id",
                       args: list[str],
                       readable: list[str], writable: list[str],
@@ -420,7 +406,7 @@ async def _submit_job(config, task_name: str, *, target_id: int, id_field: str =
                       extra_env: dict[str, str] | None = None,
                       callback_env: str | None = None,
                       callback_path: str | None = None) -> str:
-    """通用提交：按策略算资源 → 收窄会话策略 → AssumeRole → CreateJob（含售罄回退）。
+    """通用提交：按策略算资源 → 收窄会话策略 → AssumeRole → CreateJob。
 
     target_id 为任务标识（run_id 或 file_id），id_field 只用于日志；
     matrix_bytes 仅内存型（聚类）用于选内存，其余任务忽略；
@@ -440,16 +426,7 @@ async def _submit_job(config, task_name: str, *, target_id: int, id_field: str =
         callback_env=callback_env, callback_path=callback_path,
     )
 
-    try:
-        job_id = await asyncio.to_thread(_create_job, config.region, request)
-    except Exception as exc:  # pylint: disable=broad-exception-caught
-        # CreateJob 无 ClientToken 幂等字段：除「售罄（服务端保证未建作业）」外不重试
-        if not (resources.instance_types and resources.fallback_any_type and _sold_out(exc)):
-            raise
-        logger.warning("instance types sold out task=%s %s=%s, retrying without InstanceTypes",
-                       task_name, id_field, target_id)
-        request["Tasks"][0]["TaskSpec"]["Resource"].pop("InstanceTypes", None)
-        job_id = await asyncio.to_thread(_create_job, config.region, request)
+    job_id = await asyncio.to_thread(_create_job, config.region, request)
 
     logger.info("ehpc job submitted task=%s %s=%s job_id=%s image=%s",
                 task_name, id_field, target_id, job_id, config.image)
@@ -491,12 +468,12 @@ async def submit_algorithm_job(*, run_id: int, imzml_path: str, config_json: str
 
 
 async def submit_clustering_job(*, run_id: int, source_zarr_path: str,
-                                input_bytes: int | None = None,
-                                matrix_bytes: int | None = None) -> str:
+                                matrix_bytes: int,
+                                input_bytes: int | None = None) -> str:
     """提交 UMAP 聚类作业（结果写回源 zarr），返回 job_id。
 
     命令契约见模块 docstring；内存按 matrix_bytes（完整矩阵 N × P × 4）选档，
-    缺失时回退 zarr / zarr_per_matrix 估算；MEMORY_LIMIT_MB 按算出的内存自动注入。
+    MEMORY_LIMIT_MB 按算出的内存自动注入。
     """
     config = _settings()
     task = _task_config(config, "clustering")

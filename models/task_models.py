@@ -62,10 +62,9 @@ class ClusteringParams(_TaskParams):
     run_id: int
     source_zarr_path: str
     # 完整 float32 矩阵 N × P × 4：内存型按它选档（镜像预算也按矩阵算），
-    # 而不是 zarr 总大小。可选仅为兼容部署瞬间仍留在队列里的旧载荷，
-    # 缺失时提交器回退 zarr / zarr_per_matrix 估算。
-    matrix_bytes: int | None = Field(
-        default=None, ge=0,
+    # 而不是 zarr 总大小。API 在提交前读取 zarr 元数据，因此这里是必填。
+    matrix_bytes: int = Field(
+        ge=0,
         description="完整 float32 矩阵字节数（N × P × 4），内存型选档用",
     )
 
