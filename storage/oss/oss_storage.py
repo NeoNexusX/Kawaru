@@ -21,7 +21,6 @@ from alibabacloud_oss_v2 import (
     DeleteMultipleObjectsRequest,
     DeleteObject,
     DeleteObjectRequest,
-    GetObjectRequest,
     HeadObjectRequest,
     ListObjectsV2Request,
     PutObjectTaggingRequest,
