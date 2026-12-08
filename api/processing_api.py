@@ -15,6 +15,7 @@ from api_services.processing_service import (
     get_origin_for_processing,
     get_process_run_by_id,
     get_user_runs,
+    get_zarr_matrix_bytes,
     mark_clustering_run,
     rollback_clustering_run,
     rollback_process_run,
@@ -307,6 +308,10 @@ async def create_clustering_task(
                 **run_record.model_dump(), source_file_public_id=source_file_public_id,
             )
 
+        # 完整矩阵大小（N × P × 4）：镜像按它算拟合预算，内存型按它选档。
+        # 放在标记 PROCESSING 之前：读不到元数据直接返回错误，不留下卡住的状态
+        matrix_bytes = await get_zarr_matrix_bytes(run_record.out_path)  # type: ignore[arg-type]
+
         # 标记聚类状态为 processing
         await mark_clustering_run(async_session, run_record, status=ProcessingStatus.PROCESSING)
         await async_session.commit()
@@ -317,6 +322,7 @@ async def create_clustering_task(
             run_id=run_id,
             source_zarr_path=run_record.out_path, #type: ignore
             input_bytes=run_record.output_size,
+            matrix_bytes=matrix_bytes,
         ))
 
         return ExperimentProcessRunPublic(
