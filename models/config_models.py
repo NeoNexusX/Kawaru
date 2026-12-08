@@ -227,28 +227,56 @@ class CORSSettings(BaseModel):
     expose_headers: list[str]
 
 
-class EhpcResourceTier(BaseModel):
-    """按输入大小选档的资源档位。"""
-    model_config = ConfigDict(extra="forbid")
-    max_input_gib: float = Field(gt=0, description="输入大小上限（GiB）；超过最后一档时沿用最后一档")
-    cores: int = Field(ge=1, description="该档核数")
-    memory_gib: int = Field(ge=1, description="该档内存（GiB）")
-    system_disk_gib: int = Field(ge=10, description="该档系统盘（GiB）；10 GiB 为实测可行的下限")
-    instance_types: list[str] = Field(default_factory=list, description="该档候选实例规格，最多 5 个；留空由 INSTANT 自选")
+EhpcTaskType = Literal["compute", "memory"]
 
-    @field_validator("instance_types")
+
+class EhpcBaseSettings(BaseModel):
+    """两类资源策略共用的候选网格与单价（ehpc.base）。
+
+    候选资源 = (核数, 核数 × 内存比)，核数取 cpu_levels、内存比取 memory_ratios；
+    单价用于内存型策略按总价挑最便宜的组合，计算型只用 memory_ratios 的最小值。
+    """
+    model_config = ConfigDict(extra="forbid")
+    cpu_levels: list[int] = Field(min_length=1, description="候选核数，自动去重升序")
+    memory_ratios: list[int] = Field(min_length=1, description="内存 = 核数 × 比例（GiB/核）的候选比例，自动去重升序")
+    cpu_price: float = Field(default=1.0, ge=0, description="每核单价，与 memory_price 同单位；两者相等即按「核 + 内存总量」最小选")
+    memory_price: float = Field(default=1.0, ge=0, description="每 GiB 内存单价")
+
+    @field_validator("cpu_levels", "memory_ratios")
     @classmethod
-    def _validate_instance_types(cls, value: list[str]) -> list[str]:
-        if len(value) > 5:
-            raise ValueError("instance_types allows at most 5 entries")
-        return value
+    def _positive_sorted_unique(cls, value: list[int]) -> list[int]:
+        if any(item < 1 for item in value):
+            raise ValueError("cpu_levels / memory_ratios must be positive integers")
+        return sorted(set(value))
 
 
-class EhpcResourceSettings(BaseModel):
-    """E-HPC INSTANT 作业资源档位（所有任务共用）；只按 tiers 选档，无固定值兜底。"""
+class EhpcStrategySettings(BaseModel):
+    """某一类任务的资源策略参数（ehpc.strategies.<type>）。
+
+    系统盘 = ceil(max(system_disk_min, system_disk_ratio × D))，D 为数据量（GiB）：
+    计算型 D = 输入字节数（imzML+ibd），内存型 D = 源 zarr 字节数 / zarr_per_matrix（下载落盘）。
+    内存型选档用完整 float32 矩阵字节数（N × P × 4，API 层读 zarr 元数据），预算公式为
+    实测拟合版本：拟合矩阵预算 = floor((内存 MiB × usable_ratio − overhead) / 每 MiB 矩阵占用)。
+    预算常量（budget_*）随镜像版本同步。
+    """
     model_config = ConfigDict(extra="forbid")
-    fallback_any_type: bool = Field(default=True, description="规格售罄时去掉 instance_types 重提一次")
-    tiers: list[EhpcResourceTier] = Field(min_length=1, description="按输入大小升序的档位，至少一档；input_bytes 缺失时用最后一档（最大资源，保守）")
+    input_range_gib: tuple[float, float] | None = Field(
+        default=None,
+        description="[最小, 最大] 输入范围（GiB）；计算型必填，内存型不使用",
+    )
+    system_disk_min: int = Field(default=100, ge=10, description="系统盘下限（GiB）")
+    system_disk_ratio: float = Field(default=2.0, gt=0, description="系统盘 = ratio × D（输入 + 输出都落盘）")
+    budget_usable_ratio: float = Field(default=0.95, gt=0, le=1, description="可用内存比例（镜像实测拟合）")
+    budget_overhead_mib: float = Field(default=1200, ge=0, description="固定开销（MiB，镜像实测拟合）")
+    budget_mib_per_matrix_mib: float = Field(default=2.8, gt=0, description="每 MiB 未压缩矩阵占用的内存（MiB，镜像实测拟合）")
+    zarr_per_matrix: float = Field(default=2.0, gt=0, description="zarr 双份存储：仅用于系统盘 D 估算；内存选档直接用 matrix_bytes")
+
+    @field_validator("input_range_gib")
+    @classmethod
+    def _range_ordered(cls, value: tuple[float, float] | None) -> tuple[float, float] | None:
+        if value is not None and value[0] >= value[1]:
+            raise ValueError("input_range_gib must be [min, max] with min < max")
+        return value
 
 
 class EhpcCallbackSettings(BaseModel):
@@ -259,8 +287,9 @@ class EhpcCallbackSettings(BaseModel):
 
 
 class EhpcTaskSettings(BaseModel):
-    """单个 EHPC 任务的入口与回调；资源统一用 ehpc.resources（所有任务共用一套档位）。"""
+    """单个 EHPC 任务的入口、回调与资源策略类别（ehpc.strategies 中按 type 取参数）。"""
     model_config = ConfigDict(extra="forbid")
+    type: EhpcTaskType = Field(description="资源策略类别：compute（CPU 线性分核、内存少）/ memory（按全量采样预算选内存）")
     command: list[str] = Field(min_length=1, description="容器启动命令，如 python /app/algorithm_processing.py")
     results_prefix: str = Field(description="manifest 归档前缀，如 hpc-algorithm / hpc-clustering")
     callback_env: str | None = Field(default=None, description="回调 URL 的环境变量名（单回调任务）")
@@ -284,7 +313,7 @@ class EhpcSettings(BaseModel):
     """
     model_config = ConfigDict(extra="forbid")
     region: str = Field(default="cn-hangzhou", description="INSTANT/OSS/VPC 所在地域")
-    image: str = Field(default="", description="任务镜像地址（所有任务共用，建议固定 digest）")
+    image: str = Field(default="", description="任务镜像地址（所有任务共用，建议固定 digest 或不可变 tag）")
     private_registry: bool = Field(default=True, description="镜像仓库是否需要认证")
     vswitch_id: str = Field(default="", description="VPC 交换机 ID")
     security_group_id: str = Field(default="", description="作业安全组 ID")
@@ -294,8 +323,12 @@ class EhpcSettings(BaseModel):
     # 下发给作业容器的 STS 凭证有效期：需 ≤ RAM 角色「最大会话时长」
     # （角色默认上限 3600；要超过 3600 须先在 RAM 控制台调高角色上限，上限 43200=12h）
     sts_duration_seconds: int = Field(default=10800, ge=900, le=43200, description="STS 有效期（秒），上限 43200=12 小时")
-    # 不设默认值：default_factory 会因 tiers 至少一档而必然失败（缺 resources 时报错误导排查方向）
-    resources: EhpcResourceSettings = Field(description="所有任务共用的资源与档位")
+    # 资源不钉规格（InstanceTypes 留空由 INSTANT 按 Cores/Memory 自选）
+    base: EhpcBaseSettings = Field(description="两类策略共用的候选核数、内存比与单价")
+    # 不设默认值：缺 strategies 时报错指向配置本身，而不是某个任务提交时才 KeyError
+    strategies: dict[EhpcTaskType, EhpcStrategySettings] = Field(
+        min_length=1, description="按任务 type 分组的资源策略参数，键须覆盖所有任务的 type",
+    )
     tasks: dict[str, EhpcTaskSettings] = Field(default_factory=dict, description="按任务名分组的入口命令与回调")
 
     @model_validator(mode="after")
@@ -306,7 +339,8 @@ class EhpcSettings(BaseModel):
            （get_args(ComputeTaskParams)），与提交器注册表同源；
         3. preview 按 mode 选回调（上传的 storage_mode 决定 feature/tic，
            两种都会发生），callbacks 键必须与 PreviewMode 完全一致：
-           缺一个则对应 mode 的上传在提交时才失败，拼错则静默无用。
+           缺一个则对应 mode 的上传在提交时才失败，拼错则静默无用；
+        4. 每个任务的 type 在 strategies 里有对应参数，否则提交时才 KeyError。
         """
         for name in ("image", "vswitch_id", "security_group_id"):
             if not getattr(self, name):
@@ -320,6 +354,9 @@ class EhpcSettings(BaseModel):
                 "ehpc.tasks.preview.callbacks keys must be exactly "
                 f"{sorted(get_args(PreviewMode))} (both feature/tic uploads occur)"
             )
+        for name, task in self.tasks.items():
+            if task.type not in self.strategies:
+                raise ValueError(f"ehpc.tasks.{name}.type {task.type!r} has no ehpc.strategies entry")
         return self
 
 

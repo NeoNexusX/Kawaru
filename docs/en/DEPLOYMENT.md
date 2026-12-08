@@ -87,7 +87,25 @@ The server `.env` must cover both Compose and application startup: `DATABASE_PAS
 
 The [Nginx location](../../docker/nginx/refdb.conf) lives in the Kawaru repository. Dev CD copies it to `/opt/kawaru-dev/nginx/refdb.conf`. Prod CD copies it to `/opt/kawaru-prod/nginx/refdb.conf`.
 
-If Nginx serves the existing HTTPS site on the same host, add the matching `include` directive inside the site's `server` block. On the test server, use `include /opt/kawaru-dev/nginx/refdb.conf;`. In production, use `include /opt/kawaru-prod/nginx/refdb.conf;`. Run `sudo nginx -t && sudo nginx -s reload` after configuring the include or updating the rule.
+On both servers, the site is served by the BT Panel (宝塔) Nginx. For the first hookup, put a config file that includes the snippet in the site's extension directory. The BT site config already contains `include /www/server/panel/vhost/nginx/extension/<domain>/*.conf;`, and files in that directory are not affected when the panel rewrites the site config.
+
+Test server (`sxo.neonexus.top`):
+
+```bash
+sudo mkdir -p /www/server/panel/vhost/nginx/extension/sxo.neonexus.top
+echo 'include /opt/kawaru-dev/nginx/refdb.conf;' | sudo tee /www/server/panel/vhost/nginx/extension/sxo.neonexus.top/refdb.conf
+sudo /www/server/nginx/sbin/nginx -t && sudo /www/server/nginx/sbin/nginx -s reload
+```
+
+Production (replace `<prod-domain>` with the actual domain):
+
+```bash
+sudo mkdir -p /www/server/panel/vhost/nginx/extension/<prod-domain>
+echo 'include /opt/kawaru-prod/nginx/refdb.conf;' | sudo tee /www/server/panel/vhost/nginx/extension/<prod-domain>/refdb.conf
+sudo /www/server/nginx/sbin/nginx -t && sudo /www/server/nginx/sbin/nginx -s reload
+```
+
+Verify with `curl -fsS https://<domain>/refdb/health`, which should return `{"status": "ok"}`. If it returns the frontend page, the include is not active. A 502 means the RefDB service is not running. After CD syncs an updated snippet, run the last command again to reload Nginx; the new rule takes effect only after the reload.
 
 This rule forwards `/refdb/kegg` to `http://127.0.0.1:8010/kegg`. RefDB queries are public. The proxy clears incoming `Authorization` and `Cookie` headers for this path. The [RefDB repository](https://github.com/NeoNexusX/kawaru-refdb) deploys the service from `dev` on the test server and `main` in production.
 

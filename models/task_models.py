@@ -18,7 +18,7 @@ class _TaskParams(BaseModel):
 
     input_bytes: int = Field(
         ge=0,
-        description="输入总字节数（必填）；EHPC 选资源档位并注入容器 INPUT_SIZE_BYTES",
+        description="输入总字节数（必填）；EHPC 按它算资源（内存型另用 matrix_bytes）",
     )
 
 
@@ -61,6 +61,12 @@ class ClusteringParams(_TaskParams):
 
     run_id: int
     source_zarr_path: str
+    # 完整 float32 矩阵 N × P × 4：内存型按它选档（镜像预算也按矩阵算），
+    # 而不是 zarr 总大小。API 在提交前读取 zarr 元数据，因此这里是必填。
+    matrix_bytes: int = Field(
+        ge=0,
+        description="完整 float32 矩阵字节数（N × P × 4），内存型选档用",
+    )
 
 
 PreviewMode = Literal["feature", "tic"]
