@@ -136,12 +136,12 @@ ehpc:
   # 资源策略：任务按 type 分两类（compute / memory），各用 ehpc.strategies 里的一组参数；
   # 不钉 InstanceTypes，由 INSTANT 按 Cores/Memory 自选规格
   base:
-    cpu_levels: [2, 4, 6, 8, 10, 12, 14, 16]   # 候选核数
+    cpu_levels: [2, 4, 8, 12, 16]              # INSTANT 可选的核数档位（计算型取 4..16 的子序列）
     memory_ratios: [1, 2, 4, 6, 8]             # 候选「内存 = 核数 × 比例（GiB/核）」
     cpu_price: 1               # 内存型按「核 × cpu_price + 内存 × memory_price」取总价最低；两者相等即按核 + 内存总量最小选
     memory_price: 1
   strategies:
-    compute:                   # 原始转换 / 上传后预览 / 预处理：按范围线性分核（0–200 → 每 25 GiB 升一级，起步 4 核、封顶 8 核），内存 = 核数 × 最小比例
+    compute:                   # 原始转换 / 上传后预览 / 预处理：按范围线性分核 0–200 → 每 25 GiB 升一档，档位取 cpu_levels[1:] = 4/8/12/16，内存 = 核数 × 最小比例
       input_range_gib: [0, 200]
       system_disk_min: 100     # 系统盘 = ceil(max(min, ratio × D))，D = imzML+ibd 大小（输入 + 输出都落盘）
       system_disk_ratio: 2

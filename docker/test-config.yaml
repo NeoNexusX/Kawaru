@@ -99,7 +99,7 @@ ehpc:
   vswitch_id: vsw-ci-placeholder
   security_group_id: sg-ci-placeholder
   base:
-    cpu_levels: [2, 4, 8]
+    cpu_levels: [2, 4, 8, 12, 16]
     memory_ratios: [1, 2]
   strategies:
     compute:
