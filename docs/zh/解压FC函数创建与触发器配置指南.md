@@ -8,11 +8,11 @@
 
    ![创建函数：选择事件函数](https://official-oss.oss-cn-hongkong.aliyuncs.com/docs/20261201221937705.png)
 
-2. **基础配置**：地域选中国香港，填函数名称（dev 为 `dev-unzip-oss`）；**弹性配置**按需求选择就好；**函数代码**运行时选 python，首次创建用示例代码即可（后续也可以通过zip上传代码包）。
+2. **基础配置**：地域选中国香港，填函数名称（dev 为 `dev-unzip-oss`）；**弹性配置**按需求选择，内存建议不低于 1–2GB（16×32MiB 分片缓冲约 512MiB，加上 SDK 开销）；**函数代码**运行时选 python，首次创建用示例代码即可（后续也可以通过zip上传代码包）。
 
    ![基础配置与弹性配置](https://official-oss.oss-cn-hongkong.aliyuncs.com/docs/20261201221927547.png)
 
-3. **请求处理程序**填 `index.handler`，执行超时时间填 60 秒；展开 **高级配置 → 权限**，函数角色选 `unzip`（已含 OSS 读写权限的自定义角色）。
+3. **请求处理程序**填 `index.handler`，执行超时时间填 1800 秒（示例；220GB 上限场景按实际带宽上调，建议 3600–7200 秒）；展开 **高级配置 → 权限**，函数角色选 `unzip`（已含 OSS 读写权限的自定义角色）。
 
    ![请求处理程序与函数角色](https://official-oss.oss-cn-hongkong.aliyuncs.com/docs/20261201221951189.png)
 
@@ -24,9 +24,7 @@
 
    ![挂载 NAS 文件系统](https://official-oss.oss-cn-hongkong.aliyuncs.com/docs/20261201222004283.png)
 
-6. **存储 → 挂载 OSS 对象存储**：打开开关，Bucket 选 `test-dev-oss`，填函数本地目录，访问权限选 **读写**。
-
-   ![挂载 OSS 对象存储](https://official-oss.oss-cn-hongkong.aliyuncs.com/docs/20261201222024917.png)
+6. **存储 → 挂载 OSS 对象存储**：保持关闭。函数通过 OSS SDK 直连，代码明确不经过 ossfs 挂载盘（大文件经 FUSE write-back 写入可能损坏），不需要挂载整个桶。
 
 7. 点左下角 **创建**，函数创建完成。
 

@@ -4,7 +4,7 @@ on:
   pull_request:
     branches: [test]
   push:
-    branches: [test]
+    branches: [test,feature_bear]
   workflow_dispatch:
 
 concurrency:

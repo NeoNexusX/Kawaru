@@ -39,19 +39,15 @@ def assert_run_ownership(run_user_id: int, current_user_id: int) -> bool:
     return run_user_id == current_user_id
 
 
-def run_counts_toward_quota(params_json: str | None, output_size: int | None) -> bool:
+def run_counts_toward_quota(params_json: str | None) -> bool:
     """判断一个 run 是否占用 1 次处理配额。
 
-    口径：非直转（raw_convert 不计）且曾经成功完成（output_size > 0）。
-    不能只看 status == COMPLETED：删除流程会把状态改成 DELETING /
-    DELETE_FAILED，但 output_size 仍在，finalize 时仍需退还这 1 次。
-    迁移脚本按同一谓词回填 processing_count_used，两边必须保持一致。
+    口径：非直转（raw_convert 不计）。非直转 run 在提交时预占 1 次，删除时按
+    同一谓词退还；不再依赖 output_size——失败 run 也占用额度，直到用户删除。
+    注意：历史迁移按 output_size > 0 回填，那是旧口径；本函数只用于新口径的
+    预占/退还，不要再用它回填历史数据。
     """
-    return (
-        params_json != RAW_CONVERT_MARKER
-        and output_size is not None
-        and output_size > 0
-    )
+    return params_json != RAW_CONVERT_MARKER
 
 
 def check_processing_quota(user: UserInDB) -> bool:

@@ -243,7 +243,7 @@ async def test_delete_algorithm_run_refunds_processing_count(admin_login: Tuple[
         ibd_size=DELETION_IBD_SIZE,
     )
 
-    # 1. 配额基线在直插之前读：helper 直插非直转 run 时会模拟完成回调 +1
+    # 1. 配额基线在直插之前读：helper 直插非直转 run 时会模拟提交预占 +1
     rs = await client.get("/users/quota", headers=auth)
     assert rs.status_code == 200, rs.text
     quota_before = rs.json()["processing_count_used"]
@@ -260,7 +260,7 @@ async def test_delete_algorithm_run_refunds_processing_count(admin_login: Tuple[
     rs = await client.get("/users/quota", headers=auth)
     assert rs.status_code == 200, rs.text
     assert rs.json()["processing_count_used"] == quota_before + 1, (
-        "helper must simulate the completion-callback +1: "
+        "helper must simulate the submission-reservation +1: "
         f"before={quota_before} after={rs.json()['processing_count_used']}"
     )
 
