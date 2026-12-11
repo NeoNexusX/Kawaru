@@ -371,10 +371,10 @@ async def finalize_run_deletion(
             )
 
     # 退还用户处理次数（原子操作；GREATEST 保证不低于 0）。
-    # 与迁移回填使用同一谓词：直转 run 不占处理次数，不退还。
+    # 与提交时预占使用同一谓词：直转 run 不占处理次数，不退还。
     if (
         run_record.user_id is not None
-        and run_counts_toward_quota(run_record.params_json, run_record.output_size)
+        and run_counts_toward_quota(run_record.params_json)
     ):
         await refund_processing_count(session, run_record.user_id)
 

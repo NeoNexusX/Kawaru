@@ -4,9 +4,10 @@
 #########################
 from __future__ import annotations
 
+from datetime import datetime
 from typing import Any, Sequence
 
-from sqlmodel import select, func, col, or_
+from sqlmodel import select, func, col, or_, update
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from database.db import get_async_engine
@@ -117,6 +118,27 @@ async def create_raw_convert_run(
     return run, False
 
 
+async def reserve_processing_quota(
+    async_session: AsyncSession,
+    user_id: int,
+) -> bool:
+    """提交时原子预占 1 次处理配额。
+
+    条件 UPDATE ... WHERE processing_count_used < max_processing_count 由数据库
+    在行锁内判定：并发提交只有一个能在最后一个名额上成功，其余影响 0 行。
+    必须和 run 插入放在同一事务；事务回滚时预占一起回滚。
+    """
+    result = await async_session.exec(
+        update(UserInDB)
+        .where(
+            UserInDB.id == user_id,
+            UserInDB.processing_count_used < UserInDB.max_processing_count,
+        )
+        .values(processing_count_used=UserInDB.processing_count_used + 1)
+    )
+    return result.rowcount == 1
+
+
 #########################
 # 删
 # 删除流程已切换到删除状态位架构（场景 2，删 run）：
@@ -148,8 +170,8 @@ async def refund_processing_count_for_file(
     """
     退还指定文件所有 process_run 占用的处理次数（文件级删除路径专用）。
 
-    只退“非直转且 output_size > 0”的 run——与迁移回填 processing_count_used
-    使用同一谓词。finalize_file_deletion / cleanup_failed_experiments 删除
+    只退非直转 run——与提交时预占使用同一谓词；失败 run 也占用额度，
+    删除时同样退还。finalize_file_deletion / cleanup_failed_experiments 删除
     文件记录时，run 行由 FK 级联删除、out_path 物理清理；若不在删除前按行
     退还，processing_count_used 将永久虚占。必须在 session.delete(file_record)
     之前调用。
@@ -174,15 +196,14 @@ async def refund_processing_count_for_file(
         select(
             ExperimentProcessRunInDB.user_id,
             ExperimentProcessRunInDB.params_json,
-            ExperimentProcessRunInDB.output_size,
         )
         .where(ExperimentProcessRunInDB.id.in_(run_ids))  # type: ignore # pylint: disable=no-member
         .with_for_update()
     )).all()
 
     refunded = 0
-    for run_user_id, params_json, output_size in runs:
-        if run_user_id is None or not run_counts_toward_quota(params_json, output_size):
+    for run_user_id, params_json in runs:
+        if run_user_id is None or not run_counts_toward_quota(params_json):
             continue
         await refund_processing_count(async_session, run_user_id)
         refunded += 1
@@ -233,6 +254,33 @@ async def mark_clustering_run(
         run_record.clustering_started_at = utc_time()
 
     async_session.add(run_record)
+
+
+async def claim_clustering_run(
+    async_session: AsyncSession,
+    run_id: int,
+    claimed_at: datetime,
+) -> bool:
+    """条件抢占聚类：仅当 clustering_status 为空时置为 processing。
+
+    UPDATE ... WHERE clustering_status IS NULL 由数据库在行锁内判定，两个并发
+    请求只有一个能抢到；抢不到的请求重新读取记录并按幂等语义返回。
+    claimed_at 写入 clustering_started_at，回滚时用它做归属 guard，避免误复位
+    另一个请求的新 claim。
+    """
+    result = await async_session.exec(
+        update(ExperimentProcessRunInDB)
+        .where(
+            ExperimentProcessRunInDB.id == run_id,
+            ExperimentProcessRunInDB.clustering_status.is_(None),
+        )
+        .values(
+            clustering_status=ProcessingStatus.PROCESSING,
+            clustering_started_at=claimed_at,
+            clustering_error_message=None,
+        )
+    )
+    return result.rowcount == 1
 
 
 #########################
@@ -513,6 +561,12 @@ async def rollback_process_run(
         async with AsyncSession(get_async_engine()) as cleanup_session:
             record = await get_process_run_by_id(cleanup_session, _run_id)
             if record and record.status == ProcessingStatus.PROCESSING:
+                # 提交时预占的配额随 run 一起回滚；直转 run 不占配额，不退还
+                if (
+                    record.user_id is not None
+                    and run_counts_toward_quota(record.params_json)
+                ):
+                    await refund_processing_count(cleanup_session, record.user_id)
                 await cleanup_session.delete(record)
                 await cleanup_session.commit()
                 logger.info("rolled back process run run_id=%s", _run_id)
@@ -521,6 +575,7 @@ async def rollback_process_run(
 async def rollback_clustering_run(
     async_session: AsyncSession,
     run_id: int | None,
+    claimed_at: datetime | None = None,
 ) -> None:
     """
     聚类触发失败时的统一回滚：复位 clustering_status 至未执行（None）
@@ -529,19 +584,32 @@ async def rollback_clustering_run(
     发生在标记 PROCESSING 并 commit 之后，async_session.rollback() 撤不回已提交
     的状态。开新 session 复位为 None，用户可立即重试；不复位则被「已 processing」
     幂等早退挡住，只能等 stale 兜底标 FAILED 后由运维置空重跑。
-    复位仅作用于仍处 PROCESSING 的行，失败点在标记/提交之前时是无害空操作。
+
+    claimed_at 不为空时只复位本次抢占的那一行（clustering_started_at 相同），
+    避免迟到的回滚把用户重试后产生的新 claim 复位掉。
     """
     await async_session.rollback()
     if run_id is None:
         return
 
     async with AsyncSession(get_async_engine()) as cleanup_session:
-        record = await get_process_run_by_id(cleanup_session, run_id)
-        if record and record.clustering_status == ProcessingStatus.PROCESSING:
-            record.clustering_status = None
-            record.clustering_error_message = None
-            cleanup_session.add(record)
-            await cleanup_session.commit()
+        stmt = (
+            update(ExperimentProcessRunInDB)
+            .where(
+                ExperimentProcessRunInDB.id == run_id,
+                ExperimentProcessRunInDB.clustering_status == ProcessingStatus.PROCESSING,
+            )
+            .values(
+                clustering_status=None,
+                clustering_started_at=None,
+                clustering_error_message=None,
+            )
+        )
+        if claimed_at is not None:
+            stmt = stmt.where(ExperimentProcessRunInDB.clustering_started_at == claimed_at)
+        result = await cleanup_session.exec(stmt)
+        await cleanup_session.commit()
+        if result.rowcount:
             logger.info("rolled back clustering status run_id=%s", run_id)
 
 

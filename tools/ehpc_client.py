@@ -65,10 +65,6 @@ ENV_VALUE_LIMIT = 256          # 单个环境变量值 / Command 单项上限（
 MAX_ENV_VARS = 20              # 环境变量总数上限（STS token 分块也占名额）
 MAX_ARGS = 10                  # Arg 总数上限
 MAX_COMMAND_ITEMS = 20         # Command 条数上限
-# 计算型资源阶梯：2 核粒度，起步 4 核、封顶 8 核（改这两个常量即可调整，无需改配置）。
-# 最新策略要求计算型从 4 核 / 4G 起步，所以抽掉 2 核这一格。
-COMPUTE_MIN_CORES = 4
-COMPUTE_MAX_CORES = 8
 # 作业脚本约定的退出码，命中即不再重试。INSTANT 没有「关闭整单重试」的开关
 # （RetryCount 合法值 1–10），只能在这里逐条枚举 ExitCodeActions（上限 10 条）：
 # 0 成功 / 1 容器内未预期崩溃 / 2 管线失败 / 3 manifest 上传失败 / 64 参数或凭证错误 /
@@ -192,17 +188,18 @@ def _callback_env(config, task, *, callback_env: str | None = None,
 # 内存型的选档依据是「完整拟合矩阵」字节数（N × P × 4，由 API 层读 zarr 元数据传入），不再是 zarr 总大小
 #########################
 def compute_resources(base, strategy, data_gib: float) -> tuple[int, int]:
-    """计算型：输入每「范围 / 最大核数 × 2」GiB 升 2 核，起步 4 核、封顶 8 核；内存 = 核数 × 最小内存比。
+    """计算型：输入每「范围 / 最大核数 × 2」GiB 升一档，档位取 cpu_levels 跳过 2 核后的四档。
 
-    范围 0–200、最大核数 16 时每 25 GiB 一级（4/6/8 核，≤50 GiB 都是 4 核）；
-    超出范围只封顶不报错。流式读输入、内存靠 swap 兜底，所以内存给得少；swap 是否够快需实测。
+    范围 0–200、最大核数 16 时每 25 GiB 一档（4/8/12/16 核）；
+    超出范围只封顶不报错。内存 = 核数 × 最小内存比；流式读输入、内存靠 swap 兜底。
     """
     if strategy.input_range_gib is None:
         raise ValueError("compute strategy requires input_range_gib")
     lo, hi = strategy.input_range_gib
     gib_per_step = (hi - lo) / max(base.cpu_levels) * 2
     step = math.ceil(max(data_gib, 0) / gib_per_step)
-    cores = min(COMPUTE_MAX_CORES, max(COMPUTE_MIN_CORES, 2 * max(1, step)))
+    tiers = base.cpu_levels[1:]                # 跳过 2 核档，计算型从 4 核起
+    cores = tiers[min(len(tiers), max(1, step)) - 1]
     return cores, cores * base.memory_ratios[0]
 
 

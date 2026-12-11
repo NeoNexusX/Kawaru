@@ -1,6 +1,7 @@
 """
 Processing API — API 入口层
 """
+from datetime import datetime
 from typing import Annotated
 
 from fastapi import Depends, Query
@@ -10,13 +11,14 @@ from api_services.composite_service import mark_run_for_deletion
 from api_services.file_service import get_file_record_by_public_id, get_public_ids_by_file_ids
 from api_services.processing_service import (
     assert_zarr_folder_access,
+    claim_clustering_run,
     create_process_run,
     create_raw_convert_run,
     get_origin_for_processing,
     get_process_run_by_id,
     get_user_runs,
     get_zarr_matrix_bytes,
-    mark_clustering_run,
+    reserve_processing_quota,
     rollback_clustering_run,
     rollback_process_run,
     validate_process_request,
@@ -41,6 +43,7 @@ from storage.oss.oss_storage import OssStorage
 from background.processing_background import dispatch
 from models.task_models import AlgorithmParams, ClusteringParams, RawConvertParams
 from background.file_background import delete_objects_task
+from tools import utc_time
 from tools.logger import get_logger
 
 logger = get_logger("api.processing_api")
@@ -70,6 +73,11 @@ async def create_algorithm_task(
         )
 
         assert current_user.id is not None
+        # 3. 原子预占 1 次处理配额（最终闸门；validate_process_request 只是快速预检）
+        if not await reserve_processing_quota(async_session, current_user.id):
+            logger.warning("processing quota reservation failed user=%s", current_user.id)
+            raise invalid_process_request_exception
+
         run_record = await create_process_run(
             async_session, origin, body.algorithms, current_user.id,
         )
@@ -290,6 +298,7 @@ async def create_clustering_task(
     async_session: AsyncSessionDep,
 ) -> ExperimentProcessRunPublic:
     """创建聚类分析任务 — 对已完成的算法 run 执行 UMAP/KMeans 聚类，结果写回源 zarr"""
+    claimed_at: datetime | None = None
     try:
         run_record = await validate_clustering_request(async_session, run_id, current_user)
         # 响应需要 source_file_public_id：API 层按 source_file_id 反查（service 只认 file_id）
@@ -309,13 +318,33 @@ async def create_clustering_task(
             )
 
         # 完整矩阵大小（N × P × 4）：镜像按它算拟合预算，内存型按它选档。
-        # 放在标记 PROCESSING 之前：读不到元数据直接返回错误，不留下卡住的状态
+        # 放在抢占之前：读不到元数据直接返回错误，不留下卡住的状态
         matrix_bytes = await get_zarr_matrix_bytes(run_record.out_path)  # type: ignore[arg-type]
 
-        # 标记聚类状态为 processing
-        await mark_clustering_run(async_session, run_record, status=ProcessingStatus.PROCESSING)
+        # 条件抢占：仅 clustering_status 为空时置 PROCESSING。抢不到说明并发请求
+        # 已提交或状态已变化，重新读取后按幂等语义返回，不重复投递作业。
+        claim_time = utc_time().replace(microsecond=0)
+        if not await claim_clustering_run(async_session, run_id, claim_time):
+            run_record = await get_process_run_by_id(async_session, run_id)
+            if run_record is None:
+                raise invalid_process_request_exception
+            # 身份映射可能返回旧对象，refresh 拿到并发请求写入的最新状态
+            await async_session.refresh(run_record)
+            return ExperimentProcessRunPublic(
+                **run_record.model_dump(), source_file_public_id=source_file_public_id,
+            )
+        claimed_at = claim_time
+
         await async_session.commit()
         await async_session.refresh(run_record)
+        # 用 DB 实际写入的 started_at 做 guard
+        claimed_at = run_record.clustering_started_at or claim_time
+
+        # 先构造响应再投递：dispatch 之后不再有可抛异常的代码，
+        # 避免「作业已入队但状态被回滚」。
+        response = ExperimentProcessRunPublic(
+            **run_record.model_dump(), source_file_public_id=source_file_public_id,
+        )
 
         # 异步提交聚类作业（API 层构造并校验载荷，Worker 提交 E-HPC；结果写回源 zarr）
         dispatch(ClusteringParams(
@@ -325,18 +354,20 @@ async def create_clustering_task(
             matrix_bytes=matrix_bytes,
         ))
 
-        return ExperimentProcessRunPublic(
-            **run_record.model_dump(), source_file_public_id=source_file_public_id,
-        )
+        return response
 
     except HTTPException:
+        # 抢占成功但还没投递成功时复位
+        if claimed_at is not None:
+            await rollback_clustering_run(async_session, run_id, claimed_at)
         raise
     except Exception as e:
         logger.exception("create clustering task failed run_id=%s", run_id)
-        # dispatch 失败发生在 mark(PROCESSING)+commit 之后，rollback 撤不回已提交的
-        # 状态：复位为未执行，用户可立即重试（不复位会被 PROCESSING 幂等早退挡住，
+        # dispatch 失败发生在 claim+commit 之后，rollback 撤不回已提交的状态：
+        # 复位为未执行，用户可立即重试（不复位会被 PROCESSING 幂等早退挡住，
         # 只能等 stale 兜底标 FAILED 后由运维置空重跑）
-        await rollback_clustering_run(async_session, run_id)
+        if claimed_at is not None:
+            await rollback_clustering_run(async_session, run_id, claimed_at)
         raise internal_server_error_exception from e
 
 
