@@ -8,7 +8,6 @@ from sqlmodel import select
 
 from api_services.composite_service import failed_mark_origin_record_clean
 from database.db import AsyncSessionDep
-from database.atomic_ops import atomic_increment
 from storage.oss.oss_storage import OssStorage, cleanup_oss_objects_best_effort
 
 from api_services.file_service import (
@@ -25,7 +24,6 @@ from models.experiment_models import ExperimentStatus
 from models.file_models import FileInDB, FilePublic, FileStatus
 from models.processing_models import ProcessingStatus, ExperimentProcessRunInDB, ExperimentProcessRunCallbackResponse, RAW_CONVERT_MARKER
 from models.task_models import PreviewMode, PreviewParams
-from models.user_models import UserInDB
 from exceptions.file_exceptions import (
     file_content_missing_exception,
     storage_type_not_allowed_exception,
@@ -242,10 +240,10 @@ async def algorithm_callback(
     """
     E-HPC 算法处理完成回调
 
-    根据处理结果更新 process_run 状态和用户配额。
+    根据处理结果更新 process_run 状态；配额在提交时预占，回调不再修改。
     幂等：失败仅 PROCESSING 在途时落 FAILED（终态不被覆盖）；
     成功无条件写入，超时兜底误标的 FAILED 可被迟到成功回调翻转；
-    run 已是 COMPLETED 的重复成功回调直接返回，不再重写状态 / 重复加配额
+    run 已是 COMPLETED 的重复成功回调直接返回，不再重写状态
     对象存在性：成功落库前探测 out_path，缺失直接标 FAILED
 
     :param callback_info: 算法回调信息
@@ -296,10 +294,10 @@ async def algorithm_callback(
                         run_id, attempt_id, error_message)
             return run_record
 
-        # 幂等：run 已是 COMPLETED 说明首次成功回调已提交（状态与配额同事务落库），
-        # 重复成功回调直接返回，不再重写状态 / 重复加配额（删除 run 只退一次，重复加
-        # 会造成配额永久虚高）；超时兜底误标 FAILED 的迟到成功回调（非 COMPLETED）
-        # 仍走下方正常成功分支，翻转状态并加一次。
+        # 幂等：run 已是 COMPLETED 说明首次成功回调已提交，重复成功回调直接返回，
+        # 不再重写状态；配额在提交时预占、删除时退还，回调不再累加，重复回调不会
+        # 造成配额虚高。超时兜底误标 FAILED 的迟到成功回调（非 COMPLETED）仍走下方
+        # 正常成功分支，翻转状态。
         if run_record.status == ProcessingStatus.COMPLETED:
             logger.info("algorithm callback duplicate success run_id=%s, skip", run_id)
             return run_record
@@ -347,17 +345,7 @@ async def algorithm_callback(
                     "set default_run_id=%s for file_id=%s",
                     run_record.id, run_record.source_file_id,
                 )
-        elif run_record.user_id is not None:
-            # 算法预处理成功完成：累加用户处理次数（原子操作，防止并发丢失更新）。
-            # 同一用户的多个算法任务可能几乎同时完成，FC 回调几乎同时到达；
-            # 用 UPDATE SET processing_count_used = processing_count_used + 1
-            # 由数据库引擎在排他行锁内进行 current read，保证累加结果不丢失。
-            # 幂等：重复成功回调已在上方早返回，走到这里的一定是首次完成，直接累加。
-            # （口径同 run_counts_toward_quota；output_size > 0 已在上方校验）
-            await atomic_increment(
-                async_session, UserInDB, run_record.user_id,
-                "processing_count_used", 1,
-            )
+        # 算法 run 的配额已在提交时预占，成功回调不再累加；删除时按非直转谓词退还。
 
         await async_session.commit()
         await async_session.refresh(run_record)

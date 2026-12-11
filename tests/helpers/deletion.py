@@ -76,8 +76,8 @@ async def insert_completed_run(
     的时序一致。params_json 置 RAW_CONVERT_MARKER 并把 file.default_run_id 指向
     该 run（wire_default_run=True 时），供场景 ② 断言 finalize 清 default_run_id。
 
-    配额口径：真实链路中处理次数在 run 完成回调时 +1（直转不计），删 run 的
-    finalize 再 -1。直插行没有完成回调，非直转 run 这里同步把
+    配额口径：真实链路中非直转 run 在提交时预占 1 次（直转不计），删 run 的
+    finalize 再 -1。直插行没有提交预占，非直转 run 这里同步把
     processing_count_used +1 模拟该笔占用；直转 run 不占处理次数，不模拟。
     否则 finalize 的退还只会撞 GREATEST(x-1, 0) 下限、断言无从成立。
 
@@ -117,7 +117,7 @@ async def insert_completed_run(
             file_row.default_run_id = run_id
             session.add(file_row)
 
-        # 模拟 run 完成回调的处理次数计入：按 params_json 判定（与 finalize_run_deletion
+        # 模拟提交时的处理次数预占：按 params_json 判定（与 finalize_run_deletion
         # 同一谓词）——非直转 run 计 1 次；直转 run 不占处理次数，finalize 也不会退还。
         if run.params_json != RAW_CONVERT_MARKER:
             user_row = (await session.exec(

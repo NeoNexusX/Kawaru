@@ -20,7 +20,7 @@ def _task(**overrides):
 
 
 def _base(**overrides) -> EhpcBaseSettings:
-    base = dict(cpu_levels=[2, 4, 6, 8, 10, 12, 14, 16], memory_ratios=[1, 2, 4, 6, 8],
+    base = dict(cpu_levels=[2, 4, 8, 12, 16], memory_ratios=[1, 2, 4, 8],
                 cpu_price=1.0, memory_price=1.0)
     base.update(overrides)
     return EhpcBaseSettings(**base)
@@ -261,22 +261,24 @@ async def test_preview_feature_injects_memory_limit(monkeypatch):
 
 
 class TestComputeResources:
-    """计算型：范围 0–200、最大核数 16 → 每 25 GiB 升 2 核；起步 4 核、封顶 8 核。"""
+    """计算型：每 25 GiB 升一档，档位取 cpu_levels[1:] → 4/8/12/16 核。"""
 
-    def test_steps_and_cap(self):
-        cases = {0: (4, 4), 25: (4, 4), 50: (4, 4), 50.1: (6, 6),
-                 75: (6, 6), 75.1: (8, 8), 220: (8, 8)}
+    def test_tiers_and_cap(self):
+        # 4/8/12/16 核分别覆盖 ≤25 / 25–50 / 50–75 / >75 GiB
+        cases = {0: (4, 4), 25: (4, 4), 25.1: (8, 8), 50: (8, 8),
+                 50.1: (12, 12), 75: (12, 12), 75.1: (16, 16), 220: (16, 16)}
         for data_gib, expected in cases.items():
             assert ehpc.compute_resources(_base(), _strategy(), data_gib) == expected
 
     def test_range_scales_step(self):
-        # 范围 0–100 → 每 12.5 GiB 一级；起步仍为 4 核
-        assert ehpc.compute_resources(_base(), _strategy(input_range_gib=[0, 100]), 13) == (4, 4)
-        assert ehpc.compute_resources(_base(), _strategy(input_range_gib=[0, 100]), 26) == (6, 6)
+        # 范围 0–100 → 每 12.5 GiB 一级：13 GiB 到第二档，26 GiB 到第三档
+        strategy = _strategy(input_range_gib=[0, 100])
+        assert ehpc.compute_resources(_base(), strategy, 13) == (8, 8)
+        assert ehpc.compute_resources(_base(), strategy, 26) == (12, 12)
 
     def test_memory_uses_smallest_ratio(self):
         base = _base(memory_ratios=[8, 1, 4])  # 自动去重升序，最小值为 1
-        assert ehpc.compute_resources(base, _strategy(), 30) == (4, 4)
+        assert ehpc.compute_resources(base, _strategy(), 30) == (8, 8)
 
 
 class TestMatrixBudget:
@@ -302,8 +304,9 @@ class TestMemoryResources:
         assert ehpc.memory_resources(base, strategy, 8 * 2**30) == (4, 32)
 
     def test_tie_prefers_more_cores(self):
-        # 内存单价是核的 2 倍时，(2 核, 8G) 与 (6 核, 6G) 同为 18
-        base = _base(cpu_price=1.0, memory_price=2.0)
+        # 生产网格下不会出现同价并列；用合成网格验证同价分支（内存单价是核的 2 倍）：
+        # (2 核, 4 倍比 → 8G) 与 (6 核, 1 倍比 → 6G) 同为 18
+        base = _base(cpu_levels=[2, 6], memory_ratios=[1, 4], cpu_price=1.0, memory_price=2.0)
         assert ehpc.memory_resources(base, _strategy(), 1500 * 2**20) == (6, 6)
 
     def test_beyond_budget_uses_max(self):
@@ -315,7 +318,7 @@ class TestPlanResources:
 
     def test_compute_disk_is_input_plus_output(self):
         chosen = ehpc.plan_resources(_config(), _task(), 120 * 2**30)
-        assert (chosen.cores, chosen.memory_gib, chosen.system_disk_gib) == (8, 8, 240)
+        assert (chosen.cores, chosen.memory_gib, chosen.system_disk_gib) == (16, 16, 240)
 
     def test_memory_disk_is_zarr_size(self):
         chosen = ehpc.plan_resources(_config(), _task(type="memory"), 300 * 2**30,

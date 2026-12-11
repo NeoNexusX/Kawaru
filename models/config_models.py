@@ -234,11 +234,12 @@ class EhpcBaseSettings(BaseModel):
     """两类资源策略共用的候选网格与单价（ehpc.base）。
 
     候选资源 = (核数, 核数 × 内存比)，核数取 cpu_levels、内存比取 memory_ratios；
-    单价用于内存型策略按总价挑最便宜的组合，计算型只用 memory_ratios 的最小值。
+    单价用于内存型策略按总价挑最便宜的组合。计算型从 cpu_levels 第二档起
+    按输入范围升级（当前 4/8/12/16），只用 memory_ratios 的最小值。
     """
     model_config = ConfigDict(extra="forbid")
     cpu_levels: list[int] = Field(min_length=1, description="候选核数，自动去重升序")
-    memory_ratios: list[int] = Field(min_length=1, description="内存 = 核数 × 比例（GiB/核）的候选比例，自动去重升序")
+    memory_ratios: list[int] = Field(min_length=1, description="内存 = 核数 × 比例（GiB/核）的候选比例，自动去重升序；只填统一算力存在的比例（当前 1/2/4/8）")
     cpu_price: float = Field(default=1.0, ge=0, description="每核单价，与 memory_price 同单位；两者相等即按「核 + 内存总量」最小选")
     memory_price: float = Field(default=1.0, ge=0, description="每 GiB 内存单价")
 
@@ -255,6 +256,7 @@ class EhpcStrategySettings(BaseModel):
 
     系统盘 = ceil(max(system_disk_min, system_disk_ratio × D))，D 为数据量（GiB）：
     计算型 D = 输入字节数（imzML+ibd），内存型 D = 源 zarr 字节数 / zarr_per_matrix（下载落盘）。
+    计算型档位取 cpu_levels[1:]（当前 4/8/12/16 核），按输入范围线性升级。
     内存型选档用完整 float32 矩阵字节数（N × P × 4，API 层读 zarr 元数据），预算公式为
     实测拟合版本：拟合矩阵预算 = floor((内存 MiB × usable_ratio − overhead) / 每 MiB 矩阵占用)。
     预算常量（budget_*）随镜像版本同步。

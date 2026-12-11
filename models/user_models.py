@@ -134,7 +134,7 @@ class UserQuotaPublic(SQLModel):
     max_total_file_size: int = Field(description="用户上传文件总大小限额（GB）")
 
     # 处理相关
-    processing_count_used: int = Field(description="用户已用处理次数（当前保留的非直转已完成 run 数）")
+    processing_count_used: int = Field(description="用户已用处理次数（当前保留的非直转已预占 run 数；提交时预占，删除时退还）")
     max_processing_count: int = Field(description="用户最大可处理次数")
 
     # 下载相关
