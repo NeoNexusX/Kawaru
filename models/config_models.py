@@ -239,7 +239,7 @@ class EhpcBaseSettings(BaseModel):
     """
     model_config = ConfigDict(extra="forbid")
     cpu_levels: list[int] = Field(min_length=1, description="候选核数，自动去重升序")
-    memory_ratios: list[int] = Field(min_length=1, description="内存 = 核数 × 比例（GiB/核）的候选比例，自动去重升序")
+    memory_ratios: list[int] = Field(min_length=1, description="内存 = 核数 × 比例（GiB/核）的候选比例，自动去重升序；只填统一算力存在的比例（当前 1/2/4/8）")
     cpu_price: float = Field(default=1.0, ge=0, description="每核单价，与 memory_price 同单位；两者相等即按「核 + 内存总量」最小选")
     memory_price: float = Field(default=1.0, ge=0, description="每 GiB 内存单价")
 

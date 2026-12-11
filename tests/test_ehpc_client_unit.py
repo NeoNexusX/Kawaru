@@ -20,7 +20,7 @@ def _task(**overrides):
 
 
 def _base(**overrides) -> EhpcBaseSettings:
-    base = dict(cpu_levels=[2, 4, 8, 12, 16], memory_ratios=[1, 2, 4, 6, 8],
+    base = dict(cpu_levels=[2, 4, 8, 12, 16], memory_ratios=[1, 2, 4, 8],
                 cpu_price=1.0, memory_price=1.0)
     base.update(overrides)
     return EhpcBaseSettings(**base)

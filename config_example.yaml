@@ -137,7 +137,7 @@ ehpc:
   # 不钉 InstanceTypes，由 INSTANT 按 Cores/Memory 自选规格
   base:
     cpu_levels: [2, 4, 8, 12, 16]              # INSTANT 可选的核数档位（计算型取 4..16 的子序列）
-    memory_ratios: [1, 2, 4, 6, 8]             # 候选「内存 = 核数 × 比例（GiB/核）」
+    memory_ratios: [1, 2, 4, 8]                # 候选「内存 = 核数 × 比例（GiB/核）」；统一算力仅有 1:1/1:2/1:4/1:8
     cpu_price: 1               # 内存型按「核 × cpu_price + 内存 × memory_price」取总价最低；两者相等即按核 + 内存总量最小选
     memory_price: 1
   strategies:
