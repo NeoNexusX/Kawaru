@@ -27,6 +27,7 @@ warm_up（--warm-up）：镜像构建期入口，用合成数据集真实跑一�
     OSS_RESULTS_PREFIX                            manifest 归档前缀，默认 hpc-clustering
     WORK_ROOT                                     工作目录父目录，默认 /tmp（系统盘）
     OSS_DOWNLOAD_EXCLUDE_ARRAYS                   默认 ion_image/intensity；空串为完整下载
+    UMAP_VERBOSE                                  UMAP 诊断日志默认开启，设为 0 关闭
     UMAP_FULL_MATRIX_MB                           可选固定矩阵预算（MiB）：正值直接生效；
                                                   未设或非正值时按作业内存自动反推
     MEMORY_LIMIT_MB                               可选：显式指定可用内存（MiB）；默认读
@@ -50,6 +51,8 @@ import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import chdir
 from fractions import Fraction
+from importlib.metadata import version
+from inspect import signature
 from itertools import islice
 from pathlib import Path
 
@@ -61,9 +64,12 @@ from hpc_io import prepare_work_directory, report_result, upload_files, valid_pa
 logger = logging.getLogger()
 
 # 峰值 RSS = 固定开销 + 放大系数 × 实际拟合的 float32 矩阵大小（MiB）。
-# 同一模型覆盖已成功的全量和抽样基准作业。大矩阵仍需用 manifest 校验。
-UMAP_FIT_BASE_MIB = 1200
-UMAP_FIT_MULTIPLIER = Fraction("2.8")
+# 全量预算供选机和作业共用，另留 5% 运行余量。
+UMAP_FIT_BASE_MIB = 1300
+UMAP_FIT_MULTIPLIER = Fraction("2.55")
+# 抽样会保留近邻索引并对未拟合行执行 transform，按实际拟合矩阵单独反推。
+UMAP_SAMPLE_BASE_MIB = 1200
+UMAP_SAMPLE_MULTIPLIER = Fraction("3.25")
 UMAP_MEMORY_SAFETY = Fraction("0.95")
 # 下载时跳过数据 chunk 的数组（zarr 根内相对路径）。
 # ion_image/intensity 是与 spectra/intensity 相同数据的 ion-major 副本：UMAP 流程只读
@@ -282,10 +288,8 @@ def _download_objects(objects: list[dict], source_root: Path, oss_prefix: str, t
 
 def _drop_file_cache(root: Path) -> None:
     """对本地目录全部文件 posix_fadvise(DONTNEED)，丢弃下载占用的 page cache。
-    cgroup 的 memory.max 按 进程 + page cache 总量计费而 peak_rss 只含进程：
-    下载 ~4.4GiB 后紧接 UMAP 的大块分配会叠加越限被 OOM kill（2026-10-20 生产
-    标定首档的失败根因）。丢弃促使脏页尽早回写、缓存转可回收，后续分配冲击由
-    reclaim 兜底；massflow 重读文件改为走磁盘，略慢但安全。"""
+    下载产生的文件缓存也占用容器内存配额，在 UMAP 分配矩阵前提示系统回收。
+    """
     if not hasattr(os, "posix_fadvise"):
         # 部分 Python 构建（如 python.org 的 macOS 版）未暴露 posix_fadvise；
         # 本地调试环境无 cgroup 配额压力，直接跳过
@@ -331,26 +335,29 @@ def _available_memory_mb() -> int:
     return 2048
 
 
-def matrix_budget_mib(memory_mib: int) -> int:
-    """按作业内存反推全量和抽样共用的拟合矩阵预算，单位 MiB。"""
+def matrix_budget_mib(memory_mib: int, *, sampled: bool = False) -> int:
+    """反推拟合矩阵预算（MiB）。选机始终使用默认的全量公式。"""
     usable_mib = memory_mib * UMAP_MEMORY_SAFETY
+    if sampled:
+        return max(0, (usable_mib - UMAP_SAMPLE_BASE_MIB) // UMAP_SAMPLE_MULTIPLIER)
     return max(0, (usable_mib - UMAP_FIT_BASE_MIB) // UMAP_FIT_MULTIPLIER)
 
 
-def _matrix_budget_mb() -> int:
-    """全量矩阵预算（MiB）：UMAP_FULL_MATRIX_MB 为正值时直接生效（固定预算）；
-    未设或非正值时按可用内存反推：预算 = (内存 × 安全系数 − 底座) / 放大系数。
-    """
-    raw = os.environ.get("UMAP_FULL_MATRIX_MB", "")
-    if raw:
-        budget = int(raw)
-        if budget > 0:
-            logger.info("matrix budget: UMAP_FULL_MATRIX_MB=%dMiB (fixed)", budget)
-            return budget
-    available = _available_memory_mb()
-    budget = matrix_budget_mib(available)
-    logger.info("matrix budget: %dMiB (auto from %dMiB memory, safety=%.2f)",
-                budget, available, UMAP_MEMORY_SAFETY)
+def _matrix_budget_mb(full_matrix_bytes: int) -> int:
+    """显式指定的矩阵预算优先，否则按作业配额判断能否全量拟合。"""
+    fixed = int(os.environ.get("UMAP_FULL_MATRIX_MB") or 0)
+    if fixed > 0:
+        logger.info("matrix budget: UMAP_FULL_MATRIX_MB=%dMiB (fixed)", fixed)
+        return fixed
+    memory_mib = _available_memory_mb()
+    full_budget = matrix_budget_mib(memory_mib)
+    full_fit = full_matrix_bytes <= full_budget * 2**20
+    budget = full_budget
+    if not full_fit:
+        # 两条预算线在小内存档可能交叉，抽样行数不能反过来触发全量拟合。
+        budget = min(full_budget, matrix_budget_mib(memory_mib, sampled=True))
+    logger.info("matrix budget: %dMiB (mode=%s full_budget=%dMiB memory=%dMiB safety=%.2f)",
+                budget, "full" if full_fit else "sampled", full_budget, memory_mib, UMAP_MEMORY_SAFETY)
     return budget
 
 
@@ -358,7 +365,7 @@ def select_umap_sampling(n_pixels: int, n_features: int) -> dict:
     """按内存预算计算拟合矩阵大小，仅使用谱数量和共享 m/z 轴长度。"""
     row_bytes = 4 * n_features
     full_matrix_bytes = n_pixels * row_bytes
-    budget_mb = _matrix_budget_mb()
+    budget_mb = _matrix_budget_mb(full_matrix_bytes)
     sample_count = min(n_pixels, budget_mb * 2**20 // row_bytes)
     ratio = sample_count / n_pixels
     # MassFlow 用 ceil(N * ratio) 计算样本数；避免浮点舍入使预算多出一行。
@@ -393,18 +400,47 @@ def _select_sample_ratio(dm) -> dict:
     return sampling
 
 
+def plot_hpc_umap(dm, **kwargs) -> None:
+    """聚类和预览共用的 UMAP 诊断开关，保留旧镜像的调用方式。"""
+    from massflow.segmentation import plot_umap_image  # pylint: disable=import-outside-toplevel
+
+    if os.environ.get("UMAP_VERBOSE", "1") == "0":
+        plot_umap_image(dm, **kwargs)
+        return
+
+    logger.info("UMAP diagnostics massflow=%s image_git_sha=%s memory_limit_mb=%s cgroup=%s",
+                version("massflow"), os.environ.get("IMAGE_GIT_SHA"),
+                os.environ.get("MEMORY_LIMIT_MB"), _cgroup_memory())
+    if "umap_verbose" in signature(plot_umap_image).parameters:
+        kwargs["umap_verbose"] = True
+    else:
+        # 已发布的 massflow 0.1.3 尚无 umap_verbose，仍可从作业侧定位长耗时阶段。
+        packages = ("umap-learn", "pynndescent", "numba", "numpy", "scipy", "scikit-learn")
+        logger.warning("MassFlow lacks umap_verbose; using HPC sampling only. %s",
+                       " ".join(f"{name}={version(name)}" for name in packages))
+
+    stopped = threading.Event()
+    sampler = threading.Thread(target=_sample_umap, args=(threading.get_ident(), stopped), daemon=True)
+    sampler.start()
+    try:
+        plot_umap_image(dm, **kwargs)
+    finally:
+        stopped.set()
+        sampler.join()
+        logger.info("UMAP diagnostics end peak_rss_mib=%.1f cgroup=%s", _peak_rss_mib(), _cgroup_memory())
+
+
 def _run_umap(local_source: str, work_dir: Path) -> dict:
     """打开本地 zarr 副本执行 UMAP：结果写回副本内部（analysis/umap），并输出 RGB 空间图。
     返回本次采样决策；UMAP 失败时抛出，不返回。"""
     # MassFlow 导入会创建 logs/，须等调用方切换到工作目录后再导入。
     from massflow.data_manager import MSDataManagerZarr # pylint: disable=import-outside-toplevel
-    from massflow.segmentation import plot_umap_image # pylint: disable=import-outside-toplevel
 
     dm = MSDataManagerZarr(filepath=local_source)
     try:
         dm.load_head_data()
         sampling = _select_sample_ratio(dm)
-        plot_umap_image(
+        plot_hpc_umap(
             dm,
             save_matrix="zarr",
             sample_ratio=sampling["ratio"],
@@ -438,10 +474,7 @@ def _diff_snapshot(before: dict, after: dict) -> list[str]:
 
 
 # ---------------------------------------------------------------------------
-# 进程内存口径：INSTANT 容器不暴露 cgroupfs（c3a1589 的 cgroup 采集生产实测为
-# null；_available_memory_mb 同样读不到，才有 MEMORY_LIMIT_MB 透传），真实配额
-# 口径拿不到。改采样 /proc/self/status 的 RSS 构成高水位：anon 峰值与
-# peak_rss_mib（ru_maxrss 含文件页）之差即文件映射页
+# 进程内存与 UMAP 运行诊断
 # ---------------------------------------------------------------------------
 
 # 采样线程维护的 /proc/self/status 高水位（kB）：VmRSS / RssAnon / RssFile。
@@ -467,6 +500,60 @@ def _read_status_kb() -> dict[str, int]:
         if key in ("VmRSS", "RssAnon", "RssFile"):
             status[key] = int(rest.split()[0])
     return status
+
+
+def _cgroup_memory() -> dict:
+    """读取容器可见的 cgroup v2 内存计数，容量单位为字节。"""
+    counters = {}
+    for name in ("memory.max", "memory.current", "memory.peak", "memory.events"):
+        try:
+            counters[name] = " ".join((Path("/sys/fs/cgroup") / name).read_text(encoding="ascii").split())
+        except OSError:
+            counters[name] = "unavailable"
+    return counters
+
+
+def _umap_stack(thread_id: int, report_components: bool) -> tuple[str, bool]:
+    """仅记录函数位置，复用最外层谱初始化已有的分量标签，不重复建图。"""
+    frame = sys._current_frames()[thread_id]
+    stack = []
+    labels = None
+    while frame is not None:
+        module = frame.f_globals.get("__name__")
+        name = frame.f_code.co_name
+        stack.append(f"{module}.{name}:{frame.f_lineno}")
+        if report_components and module == "umap.spectral" and name == "_spectral_layout":
+            labels = frame.f_locals.get("labels")
+        if name == "plot_hpc_umap":
+            break
+        frame = frame.f_back
+    if labels is not None:
+        import numpy as np  # pylint: disable=import-outside-toplevel
+
+        sizes = np.bincount(labels)
+        logger.info("UMAP spectral graph nodes=%d components=%d largest=%d singletons=%d",
+                    labels.size, sizes.size, sizes.max(), np.count_nonzero(sizes == 1))
+    return " > ".join(reversed(stack)), labels is not None
+
+
+def _sample_umap(thread_id: int, stopped: threading.Event) -> None:
+    """每 30 秒记录进程平均占用核数、内存和 UMAP 调用线程的 Python 栈。"""
+    started = previous = time.monotonic()
+    cpu = time.process_time()
+    report_components = True
+    while not stopped.wait(30):
+        now, current_cpu = time.monotonic(), time.process_time()
+        stack, reported = _umap_stack(thread_id, report_components)
+        if reported:
+            report_components = False
+        logger.info(
+            "UMAP elapsed_s=%.1f cpu_cores=%.2f rss_kib=%s peak_rss_mib=%.1f major_faults=%d "
+            "cgroup=%s stack=%s",
+            now - started, (current_cpu - cpu) / (now - previous), _read_status_kb(),
+            _peak_rss_mib(), resource.getrusage(resource.RUSAGE_SELF).ru_majflt,
+            _cgroup_memory(), stack,
+        )
+        previous, cpu = now, current_cpu
 
 
 def _start_memory_sampler(interval_seconds: float = 0.5) -> None:

@@ -22,7 +22,7 @@ from contextlib import chdir, closing
 from pathlib import Path
 
 import hpc_runtime as runtime
-from clustering_umap_kmeans import select_umap_sampling
+from clustering_umap_kmeans import plot_hpc_umap, select_umap_sampling
 from hpc_io import (
     download_object,
     missing_oss_environment,
@@ -145,10 +145,8 @@ def _generate_preview(local_imzml: Path, output: Path, mode: str, file_id: int) 
             if spectrum_count >= 5 and mz_axis is not None and len(mz_axis) > 0:
                 sampling = select_umap_sampling(spectrum_count, len(mz_axis))
                 if sampling["samples"] >= 5 and sampling["samples"] * 10 >= spectrum_count:
-                    from massflow.segmentation import plot_umap_image  # pylint: disable=import-outside-toplevel
-
-                    plot_umap_image(dm, output_path=str(output / "preview.jpg"),
-                                    sample_ratio=sampling["ratio"])
+                    plot_hpc_umap(dm, output_path=str(output / "preview.jpg"),
+                                  sample_ratio=sampling["ratio"])
                     plot_tic_image(dm, output_path=str(output / "preview_2.jpg"), cmap=cmap)
                     mz = float(mz_axis[random.randrange(len(mz_axis))])
                     plot_ion_image(dm, mz=mz, mz_tolerance=0.1,
