@@ -187,6 +187,11 @@ def _callback_env(config, task, *, callback_env: str | None = None,
 # 系统盘的数据量 D（GiB）：计算型 = 输入字节数（imzML+ibd）；内存型 = 源 zarr 字节数 / zarr_per_matrix
 # 内存型的选档依据是「完整拟合矩阵」字节数（N × P × 4，由 API 层读 zarr 元数据传入），不再是 zarr 总大小
 #########################
+# system_disk_ratio 数组索引：[0] 默认倍率，[1] raw_convert continuous 数据倍率
+DEFAULT_DISK_RATIO_INDEX = 0
+CONTINUOUS_DISK_RATIO_INDEX = 1
+
+
 def compute_resources(base, strategy, data_gib: float) -> tuple[int, int]:
     """计算型：输入每「范围 / 最大核数 × 2」GiB 升一档，档位取 cpu_levels 跳过 2 核后的四档。
 
@@ -236,10 +241,12 @@ def memory_resources(base, strategy, matrix_bytes: int) -> tuple[int, int]:
 
 
 def plan_resources(config, task, input_bytes: int | None,
-                   matrix_bytes: int | None = None) -> SimpleNamespace:
+                   matrix_bytes: int | None = None,
+                   disk_ratio_index: int = DEFAULT_DISK_RATIO_INDEX) -> SimpleNamespace:
     """按任务的 type 选策略，算出 Cores / Memory / 系统盘。
 
-    系统盘 = ceil(max(system_disk_min, system_disk_ratio × D))，三类计算任务是输入 + 输出，
+    系统盘 = ceil(max(system_disk_min, system_disk_ratio[index] × D))，三类计算任务是
+    输入 + 输出；raw_convert continuous 数据传 index=1 使用更高倍率（默认 index=0）。
     聚类 D = zarr / 2 时正好等于 zarr 大小（下载源 zarr 落盘）。
     聚类内存按 matrix_bytes 选（内存型必填，由 API 层读取 zarr 元数据后随载荷传入）。
     input_bytes 缺失按 0 处理（载荷模型要求必填，这里只是防御）。
@@ -253,10 +260,11 @@ def plan_resources(config, task, input_bytes: int | None,
         cores, memory_gib = memory_resources(config.base, strategy, matrix_bytes)
     else:
         cores, memory_gib = compute_resources(config.base, strategy, data_gib)
+    disk_ratio = strategy.system_disk_ratio[disk_ratio_index]
     return SimpleNamespace(
         cores=cores,
         memory_gib=memory_gib,
-        system_disk_gib=math.ceil(max(strategy.system_disk_min, strategy.system_disk_ratio * data_gib)),
+        system_disk_gib=math.ceil(max(strategy.system_disk_min, disk_ratio * data_gib)),
     )
 
 
@@ -402,15 +410,17 @@ async def _submit_job(config, task_name: str, *, target_id: int, id_field: str =
                       memory_limit_env: bool = False,
                       extra_env: dict[str, str] | None = None,
                       callback_env: str | None = None,
-                      callback_path: str | None = None) -> str:
+                      callback_path: str | None = None,
+                      disk_ratio_index: int = DEFAULT_DISK_RATIO_INDEX) -> str:
     """通用提交：按策略算资源 → 收窄会话策略 → AssumeRole → CreateJob。
 
     target_id 为任务标识（run_id 或 file_id），id_field 只用于日志；
     matrix_bytes 仅内存型（聚类）用于选内存，其余任务忽略；
+    disk_ratio_index 选择 system_disk_ratio 数组下标（raw_convert continuous 用 1）；
     callback_env/callback_path 用于按 mode 覆盖任务默认回调（preview）。
     """
     task = _task_config(config, task_name)
-    resources = plan_resources(config, task, input_bytes, matrix_bytes)
+    resources = plan_resources(config, task, input_bytes, matrix_bytes, disk_ratio_index)
     if memory_limit_env:
         extra_env = {**(extra_env or {}), "MEMORY_LIMIT_MB": str(resources.memory_gib * 1024)}
     policy = _session_policy(OSS_BUCKET_NAME, readable, writable)  # type: ignore[arg-type]
@@ -503,19 +513,29 @@ def _raw_convert_args(run_id: int, imzml_path: str, ibd_path: str,
 
 async def submit_raw_convert_job(*, run_id: int, imzml_path: str, ibd_path: str,
                                  output_path: str, metadata: dict | None = None,
-                                 input_bytes: int | None = None) -> str:
-    """提交原始转换作业（imzML/ibd → 新 Zarr，不启用算法），返回 job_id。"""
+                                 input_bytes: int | None = None,
+                                 storage_mode: str = "processed") -> str:
+    """提交原始转换作业（imzML/ibd → 新 Zarr，不启用算法），返回 job_id。
+
+    continuous 数据（源文件 storage_mode=continuous）输出 ion_image_zarr 占用更大，
+    系统盘使用 system_disk_ratio[1]；其余存储模式使用默认倍率 [0]。
+    """
     config = _settings()
     task = _task_config(config, "raw_convert")
     input_dir = posixpath.dirname(imzml_path.strip("/"))
     if not input_dir:
         raise ValueError("imzml_path must be under a directory")
+    disk_ratio_index = (
+        CONTINUOUS_DISK_RATIO_INDEX if storage_mode == "continuous"
+        else DEFAULT_DISK_RATIO_INDEX
+    )
     return await _submit_job(
         config, "raw_convert", target_id=run_id,
         args=_raw_convert_args(run_id, imzml_path, ibd_path, output_path, metadata),
         readable=[input_dir],
         writable=[output_path.strip("/"), _manifest_prefix(task, run_id)],
         input_bytes=input_bytes,
+        disk_ratio_index=disk_ratio_index,
     )
 
 

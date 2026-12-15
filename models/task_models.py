@@ -52,6 +52,9 @@ class RawConvertParams(_MetadataParams):
     imzml_path: str
     ibd_path: str
     output_path: str
+    storage_mode: str = Field(
+        description="源文件存储模式；continuous 时直转系统盘使用 system_disk_ratio[1]",
+    )
 
 
 class ClusteringParams(_TaskParams):
