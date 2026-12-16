@@ -41,6 +41,9 @@ class AlgorithmParams(_MetadataParams):
     imzml_path: str
     config_json: str
     output_path: str
+    storage_mode: str = Field(
+        description="源文件存储模式；continuous 且输出 ion_image_zarr 时系统盘使用 system_disk_ratio[1]",
+    )
 
 
 class RawConvertParams(_MetadataParams):
