@@ -61,25 +61,28 @@ def test_dispatch_enqueues_validated_task(monkeypatch):
     pb.dispatch(AlgorithmParams(
         run_id=11, imzml_path="origin/a.imzML", config_json="{}",
         output_path="processed/run_11.zarr", metadata=None, input_bytes=123,
+        storage_mode="continuous",
     ))
 
     assert calls == [("algorithm", {
         "run_id": 11, "imzml_path": "origin/a.imzML", "config_json": "{}",
         "output_path": "processed/run_11.zarr", "metadata": {}, "input_bytes": 123,
+        "storage_mode": "continuous",
     })]
 
 
 def test_model_requires_input_bytes():
     """输入大小必填：缺失时 API 构造载荷即报错。"""
     with pytest.raises(ValidationError, match="input_bytes"):
-        AlgorithmParams(run_id=1, imzml_path="a", config_json="{}", output_path="out/")
+        AlgorithmParams(run_id=1, imzml_path="a", config_json="{}", output_path="out/",
+                        storage_mode="processed")
 
 
 def test_model_rejects_unknown_field():
     """拼错的参数名在 API 构造载荷时即报错（extra=forbid）。"""
     with pytest.raises(ValidationError, match="extra_forbidden"):
         AlgorithmParams(run_id=1, imzml_path="a", config_json="{}",
-                        output_path="out/", typo_field=1)
+                        output_path="out/", storage_mode="processed", typo_field=1)
 
 
 def test_model_rejects_invalid_preview_mode():
@@ -97,7 +100,7 @@ def test_dispatch_without_backend_raises(monkeypatch):
 
     with pytest.raises(ValueError, match="no backend registered"):
         pb.dispatch(_OrphanParams(run_id=1, imzml_path="a", config_json="{}",
-                                  output_path="out/", input_bytes=1))
+                                  output_path="out/", input_bytes=1, storage_mode="processed"))
     assert calls == []
 
 

@@ -4,7 +4,7 @@ from types import SimpleNamespace
 import pytest
 
 import tools.ehpc_client as ehpc
-from models.config_models import EhpcBaseSettings, EhpcSettings, EhpcStrategySettings
+from models.config_models import EhpcBaseSettings, EhpcSettings, EhpcStrategySettings, OSSSettings
 
 
 def _task(**overrides):
@@ -27,7 +27,7 @@ def _base(**overrides) -> EhpcBaseSettings:
 
 
 def _strategy(**overrides) -> EhpcStrategySettings:
-    strategy = dict(input_range_gib=[0, 200], system_disk_min=100, system_disk_ratio=2.0)
+    strategy = dict(input_range_gib=[0, 200], system_disk_min=100, system_disk_ratio=[2.0, 4.0])
     strategy.update(overrides)
     return EhpcStrategySettings(**strategy)
 
@@ -282,13 +282,13 @@ class TestComputeResources:
 
 
 class TestMatrixBudget:
-    """镜像预算公式：floor((内存 MiB × 0.95 − 1200) / 2.8)，按完整矩阵计。"""
+    """镜像全量预算公式：floor((内存 MiB × 0.95 − 1300) / 2.55)，按完整矩阵计（抽样预算由镜像内部算）。"""
 
     def test_known_points(self):
         strategy = _strategy()
-        assert ehpc.matrix_budget_mib(4, strategy) == 961
-        assert ehpc.matrix_budget_mib(8, strategy) == 2350
-        assert ehpc.matrix_budget_mib(128, strategy) == 44042   # 顶配 16 核 × 8 约 43 GiB 矩阵
+        assert ehpc.matrix_budget_mib(4, strategy) == 1016
+        assert ehpc.matrix_budget_mib(8, strategy) == 2542
+        assert ehpc.matrix_budget_mib(128, strategy) == 48320   # 顶配 16 核 × 8 约 47 GiB 矩阵
 
     def test_never_negative(self):
         assert ehpc.matrix_budget_mib(0, _strategy()) == 0
@@ -301,7 +301,7 @@ class TestMemoryResources:
         base, strategy = _base(), _strategy()
         assert ehpc.memory_resources(base, strategy, 1 * 2**30) == (2, 8)
         assert ehpc.memory_resources(base, strategy, 2 * 2**30) == (2, 8)
-        assert ehpc.memory_resources(base, strategy, 8 * 2**30) == (4, 32)
+        assert ehpc.memory_resources(base, strategy, 8 * 2**30) == (12, 24)
 
     def test_tie_prefers_more_cores(self):
         # 生产网格下不会出现同价并列；用合成网格验证同价分支（内存单价是核的 2 倍）：
@@ -336,9 +336,99 @@ class TestPlanResources:
         assert (chosen.cores, chosen.memory_gib, chosen.system_disk_gib) == (4, 4, 100)
         assert ehpc.plan_resources(_config(), _task(), None).system_disk_gib == 100
 
+    def test_disk_ratio_index_selects_multiplier(self):
+        # 60 GiB 输入：默认倍率 2 → 120 GiB；continuous 倍率 4 → 240 GiB
+        assert ehpc.plan_resources(_config(), _task(), 60 * 2**30).system_disk_gib == 120
+        chosen = ehpc.plan_resources(_config(), _task(), 60 * 2**30, disk_ratio_index=1)
+        assert (chosen.cores, chosen.memory_gib, chosen.system_disk_gib) == (12, 12, 240)
+
     def test_unknown_type_raises(self):
         with pytest.raises(KeyError):
             ehpc.plan_resources(_config(), _task(type="gpu"), 2**30)
+
+
+async def test_raw_convert_continuous_uses_second_disk_ratio(monkeypatch):
+    """直转仅 continuous 使用 system_disk_ratio[1]（4 倍），其余模式用默认 [0]（2 倍）。"""
+    captured = {}
+
+    async def fake_submit(config, task_name, **kwargs):
+        captured.update(kwargs)
+        return "job-1"
+
+    raw_task = _task(command=["python", "/app/imz_to_zarr.py"], results_prefix="hpc-imz-to-zarr")
+    monkeypatch.setattr(ehpc, "_settings", lambda: _config(tasks={"raw_convert": raw_task}))
+    monkeypatch.setattr(ehpc, "_submit_job", fake_submit)
+
+    common = dict(run_id=7, imzml_path="origin/a.imzML", ibd_path="origin/a.ibd",
+                  output_path="processed/run_7.zarr")
+    await ehpc.submit_raw_convert_job(**common, storage_mode="continuous")
+    assert captured["disk_ratio_index"] == ehpc.CONTINUOUS_DISK_RATIO_INDEX
+    await ehpc.submit_raw_convert_job(**common, storage_mode="processed")
+    assert captured["disk_ratio_index"] == ehpc.DEFAULT_DISK_RATIO_INDEX
+
+
+class TestAlgorithmDiskRatio:
+    """预处理两种情况输出 ion_image_zarr、使用 system_disk_ratio[1]（4 倍）：
+    1. continuous 输入未做 peak_pick；2. 任意输入做了 peak_align。其余用默认 [0]。"""
+
+    def test_continuous_without_peak_pick_uses_four_x(self):
+        config = '{"baseline_correction":{"method":"snip_numba"},"noise_reduction":{}}'
+        assert ehpc._algorithm_disk_ratio_index(config, "continuous") == ehpc.CONTINUOUS_DISK_RATIO_INDEX
+
+    def test_continuous_with_peak_pick_uses_default(self):
+        config = '{"peak_pick":{},"baseline_correction":{}}'
+        assert ehpc._algorithm_disk_ratio_index(config, "continuous") == ehpc.DEFAULT_DISK_RATIO_INDEX
+
+    def test_peak_align_uses_four_x_for_any_input(self):
+        config = '{"peak_align":{"units":"ppm"}}'
+        assert ehpc._algorithm_disk_ratio_index(config, "continuous") == ehpc.CONTINUOUS_DISK_RATIO_INDEX
+        assert ehpc._algorithm_disk_ratio_index(config, "processed") == ehpc.CONTINUOUS_DISK_RATIO_INDEX
+        # peak_pick + peak_align 也按 peak_align 走 4 倍
+        with_pick = '{"peak_pick":{},"peak_align":{"units":"ppm"}}'
+        assert ehpc._algorithm_disk_ratio_index(with_pick, "continuous") == ehpc.CONTINUOUS_DISK_RATIO_INDEX
+        assert ehpc._algorithm_disk_ratio_index(with_pick, "processed") == ehpc.CONTINUOUS_DISK_RATIO_INDEX
+
+    def test_processed_without_peak_align_uses_default(self):
+        config = '{"peak_pick":{},"baseline_correction":{}}'
+        assert ehpc._algorithm_disk_ratio_index(config, "processed") == ehpc.DEFAULT_DISK_RATIO_INDEX
+
+    def test_null_fields_are_treated_as_disabled(self):
+        assert ehpc._algorithm_disk_ratio_index(
+            '{"peak_pick":null,"peak_align":null}', "continuous") == ehpc.CONTINUOUS_DISK_RATIO_INDEX
+        assert ehpc._algorithm_disk_ratio_index("{}", "processed") == ehpc.DEFAULT_DISK_RATIO_INDEX
+
+
+async def test_submit_algorithm_job_passes_disk_ratio_index(monkeypatch):
+    captured = {}
+
+    async def fake_submit(config, task_name, **kwargs):
+        captured.update(kwargs)
+        return "job-1"
+
+    monkeypatch.setattr(ehpc, "_settings", lambda: _config())
+    monkeypatch.setattr(ehpc, "_submit_job", fake_submit)
+
+    common = dict(run_id=7, imzml_path="origin/a.imzML", output_path="processed/run_7.zarr")
+    await ehpc.submit_algorithm_job(**common, config_json='{"baseline_correction":{}}',
+                                    storage_mode="continuous")
+    assert captured["disk_ratio_index"] == ehpc.CONTINUOUS_DISK_RATIO_INDEX
+    await ehpc.submit_algorithm_job(**common, config_json='{"peak_pick":{}}',
+                                    storage_mode="continuous")
+    assert captured["disk_ratio_index"] == ehpc.DEFAULT_DISK_RATIO_INDEX
+
+
+class TestUploadStsExpireLimit:
+    """上传 STS 有效期上限 12 小时（720 分钟）。"""
+
+    def test_accepts_720_minutes(self):
+        config = OSSSettings(oss_upload_sts_token_expire_minutes=720,
+                             oss_internal_endpoint="https://oss-internal")
+        assert config.oss_upload_sts_token_expire_minutes == 720
+
+    def test_rejects_over_12_hours(self):
+        with pytest.raises(Exception, match="oss_upload_sts_token_expire_minutes"):
+            OSSSettings(oss_upload_sts_token_expire_minutes=721,
+                        oss_internal_endpoint="https://oss-internal")
 
 
 class TestResourceModels:
