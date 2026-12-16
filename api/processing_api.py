@@ -127,6 +127,7 @@ async def create_raw_convert_task(
         # commit 后 ORM 对象属性过期（expire_on_commit），异步会话下不能再惰性加载，先取出所需字段
         filename, file_public_id = file_record.filename, file_record.public_id
         file_id, default_run_id = file_record.file_id, file_record.default_run_id
+        storage_mode = file_record.storage_mode
         assert file_id is not None
         origin, _, metadata, _ = await get_origin_for_processing(
             async_session, file_id, current_user,
@@ -177,6 +178,7 @@ async def create_raw_convert_task(
             output_path=oss_output_path,
             metadata=metadata,
             input_bytes=origin.imzml_size + origin.ibd_size,
+            storage_mode=storage_mode,
         ))
 
         return ExperimentProcessRunPublic(

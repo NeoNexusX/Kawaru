@@ -143,15 +143,16 @@ ehpc:
   strategies:
     compute:                   # 原始转换 / 上传后预览 / 预处理：按范围线性分核 0–200 → 每 25 GiB 升一档，档位取 cpu_levels[1:] = 4/8/12/16，内存 = 核数 × 最小比例
       input_range_gib: [0, 200]
-      system_disk_min: 100     # 系统盘 = ceil(max(min, ratio × D))，D = imzML+ibd 大小（输入 + 输出都落盘）
-      system_disk_ratio: 2
+      system_disk_min: 100     # 系统盘 = ceil(max(min, ratio[idx] × D))，D = imzML+ibd 大小（输入 + 输出都落盘）
+      system_disk_ratio: [2, 4] # [0]=默认倍率；[1]=raw_convert continuous 数据倍率
     memory:                    # Zarr UMAP：按完整矩阵（N × P × 4）在 100% 采样前提下选总价最低的组合，都不够则最大配置（镜像自动抽样）
       system_disk_min: 100
-      system_disk_ratio: 2     # 系统盘 D = zarr / zarr_per_matrix（下载源 zarr 落盘）
-      # 以下为镜像的 UMAP 拟合矩阵预算常量（实测拟合版）：可全量采样的矩阵(MiB) = floor((内存 MiB × usable − overhead) / per_matrix)，随镜像版本同步
+      system_disk_ratio: [2]   # 系统盘 D = zarr / zarr_per_matrix（下载源 zarr 落盘）
+      # 以下为镜像全量拟合预算常量（与镜像同步）：可全量采样的矩阵(MiB) = floor((内存 MiB × usable − overhead) / per_matrix)
+      # 抽样预算由镜像内部按剩余内存计算，后端只用全量预算选机
       budget_usable_ratio: 0.95
-      budget_overhead_mib: 1200
-      budget_mib_per_matrix_mib: 2.8
+      budget_overhead_mib: 1300
+      budget_mib_per_matrix_mib: 2.55
       zarr_per_matrix: 2    # 只用于系统盘 D 估算
   tasks:
     raw_convert:

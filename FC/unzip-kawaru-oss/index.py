@@ -146,7 +146,11 @@ async def _async_handler(event, context):
     evt = evt_lst["events"][0]
     bucket_name = evt["oss"]["bucket"]["name"]
     endpoint = "oss-" + evt["region"] + "-internal.aliyuncs.com"
-    bucket = oss2.Bucket(auth, endpoint, bucket_name)
+    # 连接池需容纳并发线程：oss2 默认池大小 10，而下载/上传各开 16 线程，多出的连接用完即被丢弃
+    # （日志刷 "Connection pool is full, discarding connection"）。下载与上传不重叠，取较大者，
+    # 另给主线程的 head/init/complete 等控制请求留余量
+    oss_pool_size = max(UNZIP_CONFIG.download_concurrency, UNZIP_CONFIG.upload_concurrency) + 4
+    bucket = oss2.Bucket(auth, endpoint, bucket_name, session=oss2.Session(pool_size=oss_pool_size))
     object_name = evt["oss"]["object"]["key"]
 
 

@@ -24,6 +24,8 @@
 
    ![挂载 NAS 文件系统](https://official-oss.oss-cn-hongkong.aliyuncs.com/docs/20261201222004283.png)
 
+   NAS 挂载盘上的文件可通过 <http://nas.neonexus.top/> 在浏览器中查看和管理，该二级域名指向一个用于管理 NAS 文件系统的 FC 应用。
+
 6. **存储 → 挂载 OSS 对象存储**：保持关闭。函数通过 OSS SDK 直连，代码明确不经过 ossfs 挂载盘（大文件经 FUSE write-back 写入可能损坏），不需要挂载整个桶。
 
 7. 点左下角 **创建**，函数创建完成。
