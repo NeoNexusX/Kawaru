@@ -172,7 +172,7 @@ docker run --rm --env-file job.env "$IMAGE" \
 
 | 模式 / 输入 | 图片目录内的输出 |
 | --- | --- |
-| `feature`，共享 m/z 轴的 continuous 数据，预算支持拟合至少 10% 且不少于 5 条谱 | `preview.jpg` 为 UMAP，`preview_2.jpg` 为 TIC，`preview_3.jpg` 为随机离子图 |
+| `feature`，共享 m/z 轴的 continuous 数据，预算支持拟合不少于 5 条谱 | `preview.jpg` 为 UMAP，`preview_2.jpg` 为 TIC，`preview_3.jpg` 为随机离子图 |
 | `feature`，其余情况 | 仅生成 TIC `preview.jpg` |
 | `tic`，任意支持的 imzML 数据 | 仅生成 TIC `preview.jpg` |
 

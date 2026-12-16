@@ -1,6 +1,6 @@
 """HPC 上传后 imzML 预览作业，迁移 FC 的 feature 和 TIC 两种任务。
 
-feature 模式：continuous 数据能拟合至少 10% 且不少于 5 条谱时生成 UMAP、TIC、随机离子图，否则仅生成 TIC。
+feature 模式：continuous 数据能拟合至少 5 条谱时生成 UMAP、TIC、随机离子图，否则仅生成 TIC。
 tic 模式：仅生成 TIC。输入顺序流式下载到本地，图片通过 OSS SDK 并发发布。
 终态写入 manifest，可选通过 FEATURE_FC_CALLBACK_URL / TIC_FC_CALLBACK_URL 回调。
 退出码：0 成功 / 2 绘图或发布失败 / 3 manifest 上传失败 / 124 外层 IO 超时 / 64 配置错误。
@@ -144,7 +144,7 @@ def _generate_preview(local_imzml: Path, output: Path, mode: str, file_id: int) 
             mz_axis = dm.ms.shared_mz_list
             if spectrum_count >= 5 and mz_axis is not None and len(mz_axis) > 0:
                 sampling = select_umap_sampling(spectrum_count, len(mz_axis))
-                if sampling["samples"] >= 5 and sampling["samples"] * 10 >= spectrum_count:
+                if sampling["samples"] >= 5:
                     plot_hpc_umap(dm, output_path=str(output / "preview.jpg"),
                                   sample_ratio=sampling["ratio"])
                     plot_tic_image(dm, output_path=str(output / "preview_2.jpg"), cmap=cmap)

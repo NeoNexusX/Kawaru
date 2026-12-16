@@ -448,7 +448,7 @@ def get_object_json(bucket, key: str) -> dict:
 # ---------------------------------------------------------------------------
 
 def upload_imzml_fixture(bucket, prefix: str, mode: str) -> dict:
-    """生成并上传 60 条非零谱的输入对；10% UMAP 抽样仍有 6 条训练谱。"""
+    """生成并上传 60 条非零谱的输入对；UMAP 采样能满足至少 5 条训练谱。"""
     import numpy as np  # pylint: disable=import-outside-toplevel
     from pyimzml.ImzMLWriter import ImzMLWriter  # pylint: disable=import-outside-toplevel
 
