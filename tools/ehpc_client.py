@@ -187,7 +187,8 @@ def _callback_env(config, task, *, callback_env: str | None = None,
 # 系统盘的数据量 D（GiB）：计算型 = 输入字节数（imzML+ibd）；内存型 = 源 zarr 字节数 / zarr_per_matrix
 # 内存型的选档依据是「完整拟合矩阵」字节数（N × P × 4，由 API 层读 zarr 元数据传入），不再是 zarr 总大小
 #########################
-# system_disk_ratio 数组索引：[0] 默认倍率，[1] raw_convert continuous 数据倍率
+# system_disk_ratio 数组索引：[0] 默认倍率，[1] 输出 ion_image_zarr 时的倍率
+# （raw_convert continuous 数据；预处理启用 peak_align 或 continuous 且未启用 peak_pick）
 DEFAULT_DISK_RATIO_INDEX = 0
 CONTINUOUS_DISK_RATIO_INDEX = 1
 
@@ -246,7 +247,7 @@ def plan_resources(config, task, input_bytes: int | None,
     """按任务的 type 选策略，算出 Cores / Memory / 系统盘。
 
     系统盘 = ceil(max(system_disk_min, system_disk_ratio[index] × D))，三类计算任务是
-    输入 + 输出；raw_convert continuous 数据传 index=1 使用更高倍率（默认 index=0）。
+    输入 + 输出；输出 ion_image_zarr 时传 index=1 使用更高倍率（默认 index=0）。
     聚类 D = zarr / 2 时正好等于 zarr 大小（下载源 zarr 落盘）。
     聚类内存按 matrix_bytes 选（内存型必填，由 API 层读取 zarr 元数据后随载荷传入）。
     input_bytes 缺失按 0 处理（载荷模型要求必填，这里只是防御）。
@@ -416,7 +417,7 @@ async def _submit_job(config, task_name: str, *, target_id: int, id_field: str =
 
     target_id 为任务标识（run_id 或 file_id），id_field 只用于日志；
     matrix_bytes 仅内存型（聚类）用于选内存，其余任务忽略；
-    disk_ratio_index 选择 system_disk_ratio 数组下标（raw_convert continuous 用 1）；
+    disk_ratio_index 选择 system_disk_ratio 数组下标（输出 ion_image_zarr 用 1）；
     callback_env/callback_path 用于按 mode 覆盖任务默认回调（preview）。
     """
     task = _task_config(config, task_name)
@@ -456,21 +457,44 @@ def _algorithm_args(run_id: int, imzml_path: str, config_json: str,
     return args
 
 
+def _algorithm_disk_ratio_index(config_json: str, storage_mode: str) -> int:
+    """预处理输出 ion_image_zarr 时使用 4 倍系统盘。
+
+    两种情况输出 ion_image_zarr（continuous）：
+    1. continuous 输入未做 peak_pick → 不会变成 processed；
+    2. 任意输入做了 peak_align → 最终都会是 continuous。
+    其余输出 spectra_zarr（processed），使用默认倍率。
+    """
+    config = json.loads(config_json) if config_json else {}
+    peak_pick = config.get("peak_pick") is not None
+    peak_align = config.get("peak_align") is not None
+    if peak_align or (storage_mode == "continuous" and not peak_pick):
+        return CONTINUOUS_DISK_RATIO_INDEX
+    return DEFAULT_DISK_RATIO_INDEX
+
+
 async def submit_algorithm_job(*, run_id: int, imzml_path: str, config_json: str,
                                output_path: str, metadata: dict | None = None,
-                               input_bytes: int | None = None) -> str:
-    """提交预处理作业，返回 INSTANT job_id；失败抛异常。"""
+                               input_bytes: int | None = None,
+                               storage_mode: str = "processed") -> str:
+    """提交预处理作业，返回 INSTANT job_id；失败抛异常。
+
+    输出 ion_image_zarr 时系统盘使用 system_disk_ratio[1]（4 倍），
+    输出 spectra_zarr 时使用默认倍率 [0]。
+    """
     config = _settings()
     task = _task_config(config, "algorithm")
     input_dir = posixpath.dirname(imzml_path.strip("/"))
     if not input_dir:
         raise ValueError("imzml_path must be under a directory")
+    disk_ratio_index = _algorithm_disk_ratio_index(config_json, storage_mode)
     return await _submit_job(
         config, "algorithm", target_id=run_id,
         args=_algorithm_args(run_id, imzml_path, config_json, output_path, metadata),
         readable=[input_dir],
         writable=[output_path.strip("/"), _manifest_prefix(task, run_id)],
         input_bytes=input_bytes,
+        disk_ratio_index=disk_ratio_index,
     )
 
 
