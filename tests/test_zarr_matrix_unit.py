@@ -48,7 +48,7 @@ def _fake_context(client):
     return _ctx()
 
 
-async def test_matrix_bytes_from_axes(monkeypatch):
+async def test_matrix_shape_from_axes(monkeypatch):
     shapes = {
         "processed/run_1.zarr/axes/coordinates/zarr.json": {"shape": [10]},
         "processed/run_1.zarr/axes/mz/zarr.json": {"shape": [20]},
@@ -58,17 +58,17 @@ async def test_matrix_bytes_from_axes(monkeypatch):
         return shapes.get(path)
 
     monkeypatch.setattr(processing_service.OssStorage, "get_json_object", fake_get_json_object)
-    assert await processing_service.get_zarr_matrix_bytes("processed/run_1.zarr/") == 800
+    assert await processing_service.get_zarr_matrix_shape("processed/run_1.zarr/") == (10, 20)
 
 
 @pytest.mark.parametrize("bad", [None, {}, {"shape": []}, {"shape": ["10"]}, {"shape": [0]}])
-async def test_matrix_bytes_invalid_metadata_is_bad_request(monkeypatch, bad):
+async def test_matrix_shape_invalid_metadata_is_bad_request(monkeypatch, bad):
     async def fake_get_json_object(_path):
         return bad
 
     monkeypatch.setattr(processing_service.OssStorage, "get_json_object", fake_get_json_object)
     with pytest.raises(HTTPException) as exc_info:
-        await processing_service.get_zarr_matrix_bytes("processed/run_1.zarr")
+        await processing_service.get_zarr_matrix_shape("processed/run_1.zarr")
     assert exc_info.value.status_code == 400
 
 

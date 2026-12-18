@@ -204,6 +204,7 @@ async def oss_upload_callback(
         dispatch(PreviewParams(
             file_id=source_file.file_id, # type: ignore
             imzml_path=imzml_path,
+            ibd_path=ibd_path,
             image_dest=image_dest,
             mode=mode,
             # 按解压后实际大小（imzML+ibd）算资源；缺失会按 0 处理

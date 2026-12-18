@@ -118,13 +118,13 @@ async def test_execute_ehpc_success(monkeypatch):
 
     result = await pb._execute(  # pylint: disable=protected-access
         "clustering", run_id=21, source_zarr_path="processed/run.zarr",
-        input_bytes=3 * 2**30, matrix_bytes=2 * 2**30,
+        input_bytes=3 * 2**30, spectrum_count=10, feature_count=20,
     )
 
     assert result == "job-1"
     assert calls == [{
         "run_id": 21, "source_zarr_path": "processed/run.zarr",
-        "input_bytes": 3 * 2**30, "matrix_bytes": 2 * 2**30,
+        "input_bytes": 3 * 2**30, "spectrum_count": 10, "feature_count": 20,
     }]
     assert notified == []
 

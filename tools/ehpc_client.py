@@ -32,7 +32,6 @@ import json
 import math
 import os
 import posixpath
-from fractions import Fraction
 from types import SimpleNamespace
 
 from alibabacloud_credentials.client import Client as CredentialClient
@@ -185,7 +184,7 @@ def _callback_env(config, task, *, callback_env: str | None = None,
 #########################
 # 资源策略（ehpc.base + ehpc.strategies，按任务 type 选择；不钉 InstanceTypes，由 INSTANT 自选）
 # 系统盘的数据量 D（GiB）：计算型 = 输入字节数（imzML+ibd）；内存型 = 源 zarr 字节数 / zarr_per_matrix
-# 内存型的选档依据是「完整拟合矩阵」字节数（N × P × 4，由 API 层读 zarr 元数据传入），不再是 zarr 总大小
+# 内存型的选档依据：源 zarr 的 N（总光谱数）/ F（共享 m/z 特征数），按镜像全量峰值模型 peak_full_mib 选档
 #########################
 # system_disk_ratio 数组索引：[0] 默认倍率，[1] 输出 ion_image_zarr 时的倍率
 # （raw_convert continuous 数据；预处理启用 peak_align 或 continuous 且未启用 peak_pick）
@@ -209,56 +208,89 @@ def compute_resources(base, strategy, data_gib: float) -> tuple[int, int]:
     return cores, cores * base.memory_ratios[0]
 
 
-def matrix_budget_mib(memory_gib: float, strategy) -> int:
-    """该内存下能 100% 采样的拟合矩阵上限（MiB）。
+def peak_full_mib(spectrum_count: int, feature_count: int, memory_mib: float,
+                  model) -> float:
+    """镜像全量拟合峰值内存估算（MiB）。
 
-    镜像按实测拟合的预算：可用内存（usable_ratio 后的 MiB）扣掉固定开销，
-    每 MiB 未压缩矩阵占 budget_mib_per_matrix_mib MiB。用 Fraction 保持与镜像一致的精确小数运算。
+    spectrum_count N 为总光谱数，feature_count F 为共享 m/z 特征数，
+    memory_mib R 为候选内存档（MiB），model 为 umap_peak_model 配置。
     """
-    usable_mib = memory_gib * 1024 * Fraction(str(strategy.budget_usable_ratio))
-    matrix_mib = (usable_mib - strategy.budget_overhead_mib) // Fraction(
-        str(strategy.budget_mib_per_matrix_mib),
+    r_row = 4 * feature_count / 2**20
+    matrix_mib = spectrum_count * r_row
+    anchor_rows = next(
+        (tier.rows for tier in model.anchor_rows_by_memory
+         if tier.max_memory_mib is None or memory_mib <= tier.max_memory_mib),
+        model.anchor_rows_by_memory[-1].rows,
     )
-    return int(max(0, matrix_mib))
+    anchor_mib = min(anchor_rows, spectrum_count) * r_row
+    anchor_factor = (
+        model.anchor_factor_small if spectrum_count <= anchor_rows
+        else model.anchor_factor_large
+    )
+    e_sq8 = (
+        max(model.sq8_matrix_ratio * matrix_mib,
+            min(spectrum_count, model.sq8_max_spectra) * r_row)
+        if model.sq8_min_features <= feature_count <= model.sq8_max_features else 0
+    )
+    p_nn = (
+        model.base_overhead_mib
+        + model.nn_spectra_coeff * spectrum_count / 1024
+        + model.nn_matrix_coeff * matrix_mib
+        + e_sq8
+    )
+    p_anc = (
+        model.base_overhead_mib
+        + model.anc_spectra_coeff * spectrum_count / 1024
+        + model.anc_matrix_coeff * matrix_mib
+        + anchor_factor * anchor_mib
+    )
+    return max(p_nn, p_anc)
 
 
-def memory_resources(base, strategy, matrix_bytes: int) -> tuple[int, int]:
-    """内存型：100% 采样前提下单价合计最低的 (核数, 内存 GiB)，同价取核多的。
+def memory_resources(base, strategy, spectrum_count: int, feature_count: int) -> tuple[int, int]:
+    """内存型：按镜像全量拟合峰值模型选最便宜且能全量拟合的 (核数, 内存 GiB)。
 
-    matrix_bytes 为完整 float32 矩阵字节数（N × P × 4）。没有任何组合够全量采样时
-    用最大配置，由镜像按 MEMORY_LIMIT_MB 自动降为抽样。
+    候选内存 R = cpu × ratio × 1024 MiB，满足
+    peak_full_mib(N, F, R) <= budget_usable_ratio × R 才视为全量拟合，同价取核多的；
+    都不满足时用最大配置，由镜像按 MEMORY_LIMIT_MB 自动降为抽样。
     """
-    matrix_mib = matrix_bytes / 2**20
-    candidates = [
-        (round(cpu * base.cpu_price + cpu * ratio * base.memory_price, 9), cpu, cpu * ratio)
-        for cpu in base.cpu_levels
-        for ratio in base.memory_ratios
-        if matrix_budget_mib(cpu * ratio, strategy) >= matrix_mib
-    ]
+    candidates = []
+    for cpu in base.cpu_levels:
+        for ratio in base.memory_ratios:
+            memory_gib = cpu * ratio
+            memory_mib = memory_gib * 1024
+            if (peak_full_mib(spectrum_count, feature_count, memory_mib,
+                              strategy.umap_peak_model)
+                    <= strategy.budget_usable_ratio * memory_mib):
+                cost = round(cpu * base.cpu_price + memory_gib * base.memory_price, 9)
+                candidates.append((cost, cpu, memory_gib))
     if not candidates:
         return max(base.cpu_levels), max(base.cpu_levels) * max(base.memory_ratios)
-    _, cpu, memory = min(candidates, key=lambda item: (item[0], -item[1]))
-    return cpu, memory
+    _, cpu, memory_gib = min(candidates, key=lambda item: (item[0], -item[1]))
+    return cpu, memory_gib
 
 
 def plan_resources(config, task, input_bytes: int | None,
-                   matrix_bytes: int | None = None,
+                   spectrum_count: int | None = None,
+                   feature_count: int | None = None,
                    disk_ratio_index: int = DEFAULT_DISK_RATIO_INDEX) -> SimpleNamespace:
     """按任务的 type 选策略，算出 Cores / Memory / 系统盘。
 
-    系统盘 = ceil(max(system_disk_min, system_disk_ratio[index] × D))，三类计算任务是
-    输入 + 输出；输出 ion_image_zarr 时传 index=1 使用更高倍率（默认 index=0）。
-    聚类 D = zarr / 2 时正好等于 zarr 大小（下载源 zarr 落盘）。
-    聚类内存按 matrix_bytes 选（内存型必填，由 API 层读取 zarr 元数据后随载荷传入）。
+    系统盘 = ceil(max(system_disk_min, system_disk_ratio[index] × D))，D 为数据量（GiB）：
+    计算型 D = 输入字节数（imzML+ibd）；内存型 D = 源 zarr 字节数 / zarr_per_matrix。
+    输出 ion_image_zarr 时传 index=1 使用更高倍率（默认 index=0）。
+    内存型按源 zarr 的 N/F 峰值模型选内存（必填，由 API 层读取 zarr 元数据后随载荷传入）。
     input_bytes 缺失按 0 处理（载荷模型要求必填，这里只是防御）。
     """
     strategy = config.strategies[task.type]
-    data_gib = (input_bytes or 0) / 2**30
+    data_gib = max(input_bytes or 0, 0) / 2**30
     if task.type == "memory":
+        if spectrum_count is None or feature_count is None:
+            raise ValueError("spectrum_count / feature_count are required for memory strategy")
         data_gib /= strategy.zarr_per_matrix
-        if matrix_bytes is None:
-            raise ValueError("matrix_bytes is required for memory strategy")
-        cores, memory_gib = memory_resources(config.base, strategy, matrix_bytes)
+        cores, memory_gib = memory_resources(
+            config.base, strategy, spectrum_count, feature_count,
+        )
     else:
         cores, memory_gib = compute_resources(config.base, strategy, data_gib)
     disk_ratio = strategy.system_disk_ratio[disk_ratio_index]
@@ -407,7 +439,8 @@ async def _submit_job(config, task_name: str, *, target_id: int, id_field: str =
                       args: list[str],
                       readable: list[str], writable: list[str],
                       input_bytes: int | None = None,
-                      matrix_bytes: int | None = None,
+                      spectrum_count: int | None = None,
+                      feature_count: int | None = None,
                       memory_limit_env: bool = False,
                       extra_env: dict[str, str] | None = None,
                       callback_env: str | None = None,
@@ -416,12 +449,15 @@ async def _submit_job(config, task_name: str, *, target_id: int, id_field: str =
     """通用提交：按策略算资源 → 收窄会话策略 → AssumeRole → CreateJob。
 
     target_id 为任务标识（run_id 或 file_id），id_field 只用于日志；
-    matrix_bytes 仅内存型（聚类）用于选内存，其余任务忽略；
+    spectrum_count/feature_count 仅内存型（聚类）用于选内存，其余任务忽略；
     disk_ratio_index 选择 system_disk_ratio 数组下标（输出 ion_image_zarr 用 1）；
     callback_env/callback_path 用于按 mode 覆盖任务默认回调（preview）。
     """
     task = _task_config(config, task_name)
-    resources = plan_resources(config, task, input_bytes, matrix_bytes, disk_ratio_index)
+    resources = plan_resources(
+        config, task, input_bytes, spectrum_count, feature_count,
+        disk_ratio_index=disk_ratio_index,
+    )
     if memory_limit_env:
         extra_env = {**(extra_env or {}), "MEMORY_LIMIT_MB": str(resources.memory_gib * 1024)}
     policy = _session_policy(OSS_BUCKET_NAME, readable, writable)  # type: ignore[arg-type]
@@ -458,7 +494,7 @@ def _algorithm_args(run_id: int, imzml_path: str, config_json: str,
 
 
 def _algorithm_disk_ratio_index(config_json: str, storage_mode: str) -> int:
-    """预处理输出 ion_image_zarr 时使用 4 倍系统盘。
+    """预处理输出 ion_image_zarr 时使用 system_disk_ratio[1] 倍率。
 
     两种情况输出 ion_image_zarr（continuous）：
     1. continuous 输入未做 peak_pick → 不会变成 processed；
@@ -479,7 +515,7 @@ async def submit_algorithm_job(*, run_id: int, imzml_path: str, config_json: str
                                storage_mode: str = "processed") -> str:
     """提交预处理作业，返回 INSTANT job_id；失败抛异常。
 
-    输出 ion_image_zarr 时系统盘使用 system_disk_ratio[1]（4 倍），
+    输出 ion_image_zarr 时系统盘使用 system_disk_ratio[1] 倍率，
     输出 spectra_zarr 时使用默认倍率 [0]。
     """
     config = _settings()
@@ -499,12 +535,12 @@ async def submit_algorithm_job(*, run_id: int, imzml_path: str, config_json: str
 
 
 async def submit_clustering_job(*, run_id: int, source_zarr_path: str,
-                                matrix_bytes: int,
+                                spectrum_count: int, feature_count: int,
                                 input_bytes: int | None = None) -> str:
     """提交 UMAP 聚类作业（结果写回源 zarr），返回 job_id。
 
-    命令契约见模块 docstring；内存按 matrix_bytes（完整矩阵 N × P × 4）选档，
-    MEMORY_LIMIT_MB 按算出的内存自动注入。
+    命令契约见模块 docstring；内存按源 zarr 的 N/F（总光谱数/共享特征数）用镜像峰值模型选档，
+    系统盘 D = zarr / zarr_per_matrix；MEMORY_LIMIT_MB 按算出的内存自动注入。
     """
     config = _settings()
     task = _task_config(config, "clustering")
@@ -516,7 +552,8 @@ async def submit_clustering_job(*, run_id: int, source_zarr_path: str,
         args=["--run-id", str(run_id), "--source-zarr-path", source],
         readable=[source],
         writable=[source, _manifest_prefix(task, run_id)],
-        input_bytes=input_bytes, matrix_bytes=matrix_bytes, memory_limit_env=True,
+        input_bytes=input_bytes, spectrum_count=spectrum_count,
+        feature_count=feature_count, memory_limit_env=True,
     )
 
 
