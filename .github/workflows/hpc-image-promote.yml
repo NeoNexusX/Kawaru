@@ -1,0 +1,75 @@
+name: HPC Image Promote
+
+# 将已构建并测试通过的 HPC 镜像晋升为 latest（不重新构建，保留原 sha-<commit> 标签）。
+# 两种触发方式：
+#   1. GitHub Actions 手动触发（workflow_dispatch）：填写已有 tag（默认 test_container；回滚填旧 sha-<commit>）
+#   2. 推送 git tag `release_container`：自动将对应 commit 已构建好的 sha-<commit> 镜像晋升为 latest
+on:
+  workflow_dispatch:
+    inputs:
+      source_tag:
+        description: '要晋升为 latest 的已有 ACR 标签（如 test_container 或 sha-<40位提交号>）'
+        required: true
+        default: 'test_container'
+        type: string
+  push:
+    tags: ['release_container']
+
+permissions:
+  contents: read
+
+env:
+  ACR_REGISTRY: crpi-y6a776c9l4k3agmh.cn-hongkong.personal.cr.aliyuncs.com
+  ACR_IMAGE: crpi-y6a776c9l4k3agmh.cn-hongkong.personal.cr.aliyuncs.com/kawaru/sxo
+
+jobs:
+  promote:
+    if: github.repository == 'dil666555/Kawaru'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Resolve source tag
+        id: source
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.source_tag }}
+          COMMIT_SHA: ${{ github.sha }}
+        run: |
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            tag="$INPUT_TAG"
+          else
+            tag="sha-$COMMIT_SHA"
+          fi
+          if [[ ! "$tag" =~ ^[A-Za-z0-9_.-]+$ ]] || [ "$tag" = "latest" ]; then
+            echo "Invalid source_tag: '$tag' (must be an existing non-latest tag like test_container or sha-<commit>)" >&2
+            exit 1
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "Will promote $ACR_IMAGE:$tag -> $ACR_IMAGE:latest"
+      - name: Check ACR login secrets
+        env:
+          ACR_USERNAME: ${{ secrets.ACR_USERNAME }}
+          ACR_PASSWORD: ${{ secrets.ACR_PASSWORD }}
+        run: |
+          : "${ACR_USERNAME:?Add repository secret ACR_USERNAME}"
+          : "${ACR_PASSWORD:?Add repository secret ACR_PASSWORD}"
+      - name: Log in to ACR
+        uses: docker/login-action@v4
+        with:
+          registry: ${{ env.ACR_REGISTRY }}
+          username: ${{ secrets.ACR_USERNAME }}
+          password: ${{ secrets.ACR_PASSWORD }}
+      - name: Promote existing image to latest
+        env:
+          SOURCE_TAG: ${{ steps.source.outputs.tag }}
+        run: |
+          src="$ACR_IMAGE:$SOURCE_TAG"
+          dst="$ACR_IMAGE:latest"
+          if ! docker pull "$src"; then
+            echo "Source image '$src' not found in ACR. Build and verify it via test_container first." >&2
+            exit 1
+          fi
+          image_sha=$(docker image inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$src" \
+            | sed -n 's/^IMAGE_GIT_SHA=//p' | head -n 1)
+          docker tag "$src" "$dst"
+          docker push "$dst"
+          echo "Promoted $src (IMAGE_GIT_SHA=${image_sha:-unknown}) -> $dst"
