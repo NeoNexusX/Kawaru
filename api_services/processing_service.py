@@ -453,11 +453,11 @@ async def validate_clustering_request(
     return run_record
 
 
-async def get_zarr_matrix_bytes(source_zarr_path: str) -> int:
-    """读源 zarr 元数据，返回完整 float32 矩阵字节数（N × P × 4）。
+async def get_zarr_matrix_shape(source_zarr_path: str) -> tuple[int, int]:
+    """读源 zarr 元数据，返回 (总光谱数 N, 共享 m/z 特征数 F)。
 
-    最新镜像按同一个矩阵大小做 UMAP 拟合预算（而不是 zarr 总大小），
-    所以内存型选档用这个值；zarr 总大小仍用于输入上限和系统盘计算。
+    N 取 axes/coordinates/zarr.json 的 shape[0]，F 取 axes/mz/zarr.json 的 shape[0]；
+    镜像按 N/F 做 UMAP 全量拟合峰值预算，后端内存型选档用同一组值。
     元数据缺失/非法时返回 400；OSS 超时/服务端故障由存储层抛 5xx，
     不把瞬时故障伪装成客户端错误。镜像自己也要读这两个文件，提前拦掉省一次计费作业。
     """
@@ -472,7 +472,7 @@ async def get_zarr_matrix_bytes(source_zarr_path: str) -> int:
                            source_zarr_path, axis)
             raise invalid_process_request_exception
         lengths.append(shape[0])
-    return lengths[0] * lengths[1] * 4
+    return lengths[0], lengths[1]
 
 
 async def get_origin_for_processing(

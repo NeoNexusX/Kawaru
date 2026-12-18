@@ -123,9 +123,9 @@ oss:
 #   FC_CALLBACK_TOKEN                          callback_enabled=true 时下发给容器的回调鉴权 token
 ehpc:
   region: cn-hongkong               # 作业地域：INSTANT 服务、交换机/安全组、OSS 内网 endpoint 必须同地域
-  # 容器镜像。生产建议固定 digest（不可变）；使用 :sha-<commit> 标签时须保证只推送不覆盖。
-  # 与 ACR 同地域可改用 -vpc 内网域名（免公网流量），跨地域拉取必须用公网地址，不能带 -vpc
-  image: "crpi-<instance-id>.cn-hongkong.personal.cr.aliyuncs.com/kawaru/sxo:sha-<commit>"
+  # 任务镜像（四个任务共用）。同地域 VPC 固定使用 -vpc 内网域名；镜像更新后平滑切到 latest。
+  # 本地或公网调试时把域名中的 -vpc.cn-hongkong 改为 .cn-hongkong。
+  image: "crpi-y6a776c9l4k3agmh-vpc.cn-hongkong.personal.cr.aliyuncs.com/kawaru/sxo:latest"
   private_registry: true            # 镜像仓库需要认证；true 时读取 .env 的 ACR_PULL_USERNAME/PASSWORD
   vswitch_id: vsw-<replace>         # 作业弹性网卡挂载的交换机（VPC 子网）；决定作业落在哪个可用区、能用到哪些规格的库存，需与 region 同地域
   security_group_id: sg-<replace>   # 作业网卡的安全组，需与交换机同 VPC；回调用公网出口，出方向需放行后端回调端口
@@ -144,16 +144,28 @@ ehpc:
     compute:                   # 原始转换 / 上传后预览 / 预处理：按范围线性分核 0–200 → 每 25 GiB 升一档，档位取 cpu_levels[1:] = 4/8/12/16，内存 = 核数 × 最小比例
       input_range_gib: [0, 200]
       system_disk_min: 100     # 系统盘 = ceil(max(min, ratio[idx] × D))，D = imzML+ibd 大小（输入 + 输出都落盘）
-      system_disk_ratio: [2, 4] # [0]=默认倍率；[1]=输出 ion_image_zarr 时倍率（直转 continuous / 预处理）
-    memory:                    # Zarr UMAP：按完整矩阵（N × P × 4）在 100% 采样前提下选总价最低的组合，都不够则最大配置（镜像自动抽样）
+      system_disk_ratio: [2, 6] # [0]=默认倍率；[1]=输出 ion_image_zarr 时倍率（直转 continuous / 预处理）
+    memory:                    # Zarr UMAP：按源 zarr 的 N/F 全量拟合峰值模型选总价最低组合，都不够则最大配置；盘 D = zarr / zarr_per_matrix
       system_disk_min: 100
       system_disk_ratio: [2]   # 系统盘 D = zarr / zarr_per_matrix（下载源 zarr 落盘）
-      # 以下为镜像全量拟合预算常量（与镜像同步）：可全量采样的矩阵(MiB) = floor((内存 MiB × usable − overhead) / per_matrix)
-      # 抽样预算由镜像内部按剩余内存计算，后端只用全量预算选机
       budget_usable_ratio: 0.95
-      budget_overhead_mib: 1300
-      budget_mib_per_matrix_mib: 2.55
-      zarr_per_matrix: 2    # 只用于系统盘 D 估算
+      zarr_per_matrix: 2      # 只用于系统盘 D 估算
+      umap_peak_model:          # 内存型全量拟合峰值模型拟合常量（随镜像版本同步）
+        base_overhead_mib: 1400
+        nn_spectra_coeff: 3
+        nn_matrix_coeff: 2.05
+        anc_spectra_coeff: 1
+        anc_matrix_coeff: 1.05
+        anchor_rows_by_memory:
+          - {max_memory_mib: 4096, rows: 1024}
+          - {max_memory_mib: 8192, rows: 2048}
+          - {rows: 4096}
+        anchor_factor_small: 4.25
+        anchor_factor_large: 5.25
+        sq8_min_features: 512
+        sq8_max_features: 65793
+        sq8_matrix_ratio: 0.50
+        sq8_max_spectra: 50000
   tasks:
     raw_convert:
       type: compute            # 资源策略类别：compute / memory，须在 strategies 里有同名参数
