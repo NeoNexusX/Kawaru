@@ -63,14 +63,29 @@ from hpc_io import prepare_work_directory, report_result, upload_files, valid_pa
 
 logger = logging.getLogger()
 
-# 峰值 RSS = 固定开销 + 放大系数 × 实际拟合的 float32 矩阵大小（MiB）。
-# 全量预算供选机和作业共用，另留 5% 运行余量。
-UMAP_FIT_BASE_MIB = 1300
-UMAP_FIT_MULTIPLIER = Fraction("2.55")
-# 抽样会保留近邻索引并对未拟合行执行 transform，按实际拟合矩阵单独反推。
-UMAP_SAMPLE_BASE_MIB = 1200
-UMAP_SAMPLE_MULTIPLIER = Fraction("3.25")
+# UMAP 三阶段峰值内存模型（单位 MiB），覆盖 NN Descent、Anchor PCA 与抽样 Transform，
+# 另留 5% 运行余量。全量预测峰值 Peak_full = max(P_NN, P_anc_full) 供选机和作业共用。
+UMAP_BASE_MIB = Fraction(1400)
+# 抽样预览与超宽矩阵的实测峰值仍可高于分阶段估计，单独预留，不影响全量选机。
+UMAP_SAMPLED_RESERVE_MIB = Fraction(512)
 UMAP_MEMORY_SAFETY = Fraction("0.95")
+UMAP_NN_MATRIX_MULTIPLIER = Fraction("2.05")
+UMAP_SQ8_MIN_FEATURES = 512
+UMAP_SQ8_MAX_FEATURES = 65793
+UMAP_SQ8_CODES_MULTIPLIER = Fraction("0.50")
+UMAP_SQ8_CLIP_SAMPLE_ROWS = 50000
+UMAP_FIT_ROW_KIB = Fraction(2)
+UMAP_TOTAL_ROW_KIB = Fraction(1)
+UMAP_ANCHOR_SAMPLE_SIZE = 4096
+UMAP_ANCHOR_LIVE_FULL = Fraction("1.05")
+UMAP_ANCHOR_LIVE_SAMPLED = Fraction("2.05")
+UMAP_ANCHOR_COPY_MULTIPLIER = Fraction("5.25")
+UMAP_ANCHOR_ALIAS_MULTIPLIER = Fraction("4.25")
+UMAP_TRANSFORM_MATRIX_MULTIPLIER = Fraction("3.25")
+UMAP_TRANSFORM_QUERY_MULTIPLIER = Fraction("2.25")
+UMAP_TRANSFORM_BATCH_BUDGET_MIB = 64
+UMAP_TRANSFORM_BATCH_MIN = 64
+UMAP_TRANSFORM_BATCH_MAX = 1024
 # 下载时跳过数据 chunk 的数组（zarr 根内相对路径）。
 # ion_image/intensity 是与 spectra/intensity 相同数据的 ion-major 副本：UMAP 流程只读
 # spectra 视图与 axes/mz、axes/coordinates，但 reader 打开时的布局校验要求 ion_image
@@ -286,7 +301,7 @@ def _download_objects(objects: list[dict], source_root: Path, oss_prefix: str, t
 
 
 
-def _drop_file_cache(root: Path) -> None:
+def drop_file_cache(root: Path) -> None:
     """对本地目录全部文件 posix_fadvise(DONTNEED)，丢弃下载占用的 page cache。
     下载产生的文件缓存也占用容器内存配额，在 UMAP 分配矩阵前提示系统回收。
     """
@@ -305,6 +320,9 @@ def _drop_file_cache(root: Path) -> None:
             os.close(fd)
         files += 1
     logger.info("file cache dropped: %d files under %s", files, root)
+
+
+_drop_file_cache = drop_file_cache
 
 
 # ---------------------------------------------------------------------------
@@ -335,62 +353,212 @@ def _available_memory_mb() -> int:
     return 2048
 
 
-def matrix_budget_mib(memory_mib: int, *, sampled: bool = False) -> int:
-    """反推拟合矩阵预算（MiB）。选机始终使用默认的全量公式。"""
-    usable_mib = memory_mib * UMAP_MEMORY_SAFETY
-    if sampled:
-        return max(0, (usable_mib - UMAP_SAMPLE_BASE_MIB) // UMAP_SAMPLE_MULTIPLIER)
-    return max(0, (usable_mib - UMAP_FIT_BASE_MIB) // UMAP_FIT_MULTIPLIER)
+def select_anchor_sample_size(memory_mib: int) -> int:
+    """按候选或实际内存限制递归初始化的 PCA 锚点行数。"""
+    if memory_mib <= 4096:
+        return 1024
+    if memory_mib <= 8192:
+        return 2048
+    return UMAP_ANCHOR_SAMPLE_SIZE
 
 
-def _matrix_budget_mb(full_matrix_bytes: int) -> int:
-    """显式指定的矩阵预算优先，否则按作业配额判断能否全量拟合。"""
-    fixed = int(os.environ.get("UMAP_FULL_MATRIX_MB") or 0)
-    if fixed > 0:
-        logger.info("matrix budget: UMAP_FULL_MATRIX_MB=%dMiB (fixed)", fixed)
-        return fixed
-    memory_mib = _available_memory_mb()
-    full_budget = matrix_budget_mib(memory_mib)
-    full_fit = full_matrix_bytes <= full_budget * 2**20
-    budget = full_budget
+def select_transform_batch_size(n_features: int) -> int:
+    """按单批 ≤ 64 MiB 限幅 transform 批大小，避免宽矩阵在映射阶段出现额外尖峰。"""
+    if n_features <= 0:
+        return UMAP_TRANSFORM_BATCH_MIN
+    row_bytes = 4 * n_features
+    rows = UMAP_TRANSFORM_BATCH_BUDGET_MIB * 2**20 // row_bytes
+    return max(UMAP_TRANSFORM_BATCH_MIN, min(UMAP_TRANSFORM_BATCH_MAX, rows))
+
+
+def umap_stage_peaks_mib(
+    n_fit: int,
+    n_total: int,
+    n_features: int,
+    *,
+    full_fit: bool,
+    anchor_sample_size: int = UMAP_ANCHOR_SAMPLE_SIZE,
+    transform_batch_size: int | None = None,
+) -> dict[str, Fraction]:
+    """计算 UMAP 各阶段预测峰值内存（MiB）：NN Descent、Anchor PCA 与抽样 Transform。"""
+    base_mib = UMAP_BASE_MIB if full_fit else UMAP_BASE_MIB + UMAP_SAMPLED_RESERVE_MIB
+    row_mib = Fraction(4 * n_features, 2**20)
+    matrix_mib = n_fit * row_mib
+    row_fit_mib = Fraction(n_fit, 1024) * UMAP_FIT_ROW_KIB
+    row_tot_mib = Fraction(n_total, 1024) * UMAP_TOTAL_ROW_KIB
+
+    if UMAP_SQ8_MIN_FEATURES <= n_features <= UMAP_SQ8_MAX_FEATURES:
+        sq8_extra = max(
+            UMAP_SQ8_CODES_MULTIPLIER * matrix_mib,
+            min(n_fit, UMAP_SQ8_CLIP_SAMPLE_ROWS) * row_mib,
+        )
+    else:
+        sq8_extra = Fraction(0)
+    nn_mib = base_mib + row_fit_mib + row_tot_mib + UMAP_NN_MATRIX_MULTIPLIER * matrix_mib + sq8_extra
+
+    effective_anchor = min(anchor_sample_size, n_fit)
+    anchor_mib = effective_anchor * row_mib
+    live_mult = UMAP_ANCHOR_LIVE_FULL if full_fit else UMAP_ANCHOR_LIVE_SAMPLED
+    anchor_mult = (
+        UMAP_ANCHOR_ALIAS_MULTIPLIER if effective_anchor == n_fit else UMAP_ANCHOR_COPY_MULTIPLIER
+    )
+    anc_mib = base_mib + row_tot_mib + live_mult * matrix_mib + anchor_mult * anchor_mib
+
+    stages = {"nn": nn_mib, "anchor": anc_mib}
     if not full_fit:
-        # 两条预算线在小内存档可能交叉，抽样行数不能反过来触发全量拟合。
-        budget = min(full_budget, matrix_budget_mib(memory_mib, sampled=True))
-    logger.info("matrix budget: %dMiB (mode=%s full_budget=%dMiB memory=%dMiB safety=%.2f)",
-                budget, "full" if full_fit else "sampled", full_budget, memory_mib, UMAP_MEMORY_SAFETY)
-    return budget
+        batch_size = (
+            select_transform_batch_size(n_features)
+            if transform_batch_size is None
+            else transform_batch_size
+        )
+        query_rows = min(batch_size, max(0, n_total - n_fit))
+        query_mib = query_rows * row_mib
+        stages["transform"] = (
+            base_mib
+            + row_fit_mib
+            + row_tot_mib
+            + UMAP_TRANSFORM_MATRIX_MULTIPLIER * matrix_mib
+            + UMAP_TRANSFORM_QUERY_MULTIPLIER * query_mib
+        )
+    return stages
+
+
+def predict_full_umap_peak_mib(
+    n_pixels: int,
+    n_features: int,
+    *,
+    anchor_sample_size: int = UMAP_ANCHOR_SAMPLE_SIZE,
+) -> Fraction:
+    """预测全量峰值（MiB）。选机时传入 select_anchor_sample_size(候选内存 MiB)。"""
+    stages = umap_stage_peaks_mib(
+        n_pixels, n_pixels, n_features, full_fit=True, anchor_sample_size=anchor_sample_size,
+    )
+    return max(stages.values())
+
+
+def _max_sampled_fit_rows(
+    n_pixels: int,
+    n_features: int,
+    usable_mib: Fraction,
+    *,
+    anchor_sample_size: int,
+    transform_batch_size: int,
+) -> int:
+    """三阶段峰值对 n_fit 严格单调递增，二分求不超过可用内存红线的最大拟合行数。"""
+    lo, hi = 0, max(0, n_pixels - 1)
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        stages = umap_stage_peaks_mib(
+            mid,
+            n_pixels,
+            n_features,
+            full_fit=False,
+            anchor_sample_size=anchor_sample_size,
+            transform_batch_size=transform_batch_size,
+        )
+        if max(stages.values()) <= usable_mib:
+            lo = mid
+        else:
+            hi = mid - 1
+    return lo
+
+
+def spectrum_count(dm) -> int:
+    """返回与 MassFlow 采样一致的原始命中谱条数（含重复坐标，避免低估抽样矩阵）。"""
+    raw = int(getattr(dm, "current_spectrum_num", 0) or 0)
+    return max(len(dm.ms), raw)
 
 
 def select_umap_sampling(n_pixels: int, n_features: int) -> dict:
-    """按内存预算计算拟合矩阵大小，仅使用谱数量和共享 m/z 轴长度。"""
+    """按三阶段峰值内存模型决定全量或抽样拟合行数及 transform 批大小。"""
     row_bytes = 4 * n_features
     full_matrix_bytes = n_pixels * row_bytes
-    budget_mb = _matrix_budget_mb(full_matrix_bytes)
-    sample_count = min(n_pixels, budget_mb * 2**20 // row_bytes)
-    ratio = sample_count / n_pixels
+    memory_mib = _available_memory_mb()
+    anchor_size = select_anchor_sample_size(memory_mib)
+    batch_size = select_transform_batch_size(n_features)
+    fixed = int(os.environ.get("UMAP_FULL_MATRIX_MB") or 0)
+
+    if fixed > 0:
+        logger.info("matrix budget: UMAP_FULL_MATRIX_MB=%dMiB (fixed)", fixed)
+        sample_count = min(n_pixels, fixed * 2**20 // row_bytes)
+        full_fit = sample_count == n_pixels
+        mode = "fixed"
+        budget_mib = fixed
+        stages = umap_stage_peaks_mib(
+            sample_count,
+            n_pixels,
+            n_features,
+            full_fit=full_fit,
+            anchor_sample_size=anchor_size,
+            transform_batch_size=batch_size,
+        )
+    else:
+        usable_mib = memory_mib * UMAP_MEMORY_SAFETY
+        full_stages = umap_stage_peaks_mib(
+            n_pixels,
+            n_pixels,
+            n_features,
+            full_fit=True,
+            anchor_sample_size=anchor_size,
+        )
+        if max(full_stages.values()) <= usable_mib:
+            mode = "full"
+            sample_count = n_pixels
+            stages = full_stages
+        else:
+            mode = "sampled"
+            sample_count = _max_sampled_fit_rows(
+                n_pixels,
+                n_features,
+                usable_mib,
+                anchor_sample_size=anchor_size,
+                transform_batch_size=batch_size,
+            )
+            stages = umap_stage_peaks_mib(
+                sample_count,
+                n_pixels,
+                n_features,
+                full_fit=False,
+                anchor_sample_size=anchor_size,
+                transform_batch_size=batch_size,
+            )
+        budget_mib = math.ceil(sample_count * row_bytes / 2**20) if sample_count > 0 else 0
+
+    ratio = 1.0 if sample_count == n_pixels else sample_count / n_pixels
     # MassFlow 用 ceil(N * ratio) 计算样本数；避免浮点舍入使预算多出一行。
-    if sample_count < n_pixels and math.ceil(n_pixels * ratio) > sample_count:
+    if 0 < sample_count < n_pixels and math.ceil(n_pixels * ratio) > sample_count:
         ratio = math.nextafter(ratio, 0.0)
+    predicted_peak_mib = round(float(max(stages.values())), 1)
+    stage_summary = {name: round(float(value), 1) for name, value in stages.items()}
+    effective_anchor = min(anchor_size, sample_count)
     logger.info(
-        "UMAP pixels=%d features=%d full=%.2fMiB budget=%dMiB samples=%d ratio=%.6f sample=%.2fMiB",
-        n_pixels, n_features, full_matrix_bytes / 2**20, budget_mb,
-        sample_count, ratio, sample_count * row_bytes / 2**20,
+        "UMAP mode=%s pixels=%d features=%d full=%.2fMiB samples=%d ratio=%.6f sample=%.2fMiB "
+        "batch=%d anchor=%d memory=%s predicted_peak=%.1fMiB stages=%s",
+        mode, n_pixels, n_features, full_matrix_bytes / 2**20, sample_count, ratio,
+        sample_count * row_bytes / 2**20, batch_size, effective_anchor,
+        f"{memory_mib}MiB", predicted_peak_mib, stage_summary,
     )
     return {
+        "mode": mode,
         "pixels": n_pixels,
         "features": n_features,
         "full_matrix_mib": round(full_matrix_bytes / 2**20, 2),
-        "budget_mib": budget_mb,
+        "budget_mib": budget_mib,
         "samples": sample_count,
         "ratio": ratio,
         "sample_matrix_mib": round(sample_count * row_bytes / 2**20, 2),
+        "transform_batch_size": batch_size,
+        "anchor_sample_size": effective_anchor,
+        "memory_limit_mib": memory_mib,
+        "predicted_peak_mib": predicted_peak_mib,
+        "stage_peaks_mib": stage_summary,
     }
 
 
 def _select_sample_ratio(dm) -> dict:
     if dm.storage_mode != "continuous":
         raise ValueError("UMAP requires continuous spectra with a shared m/z axis")
-    n_pixels = len(dm.ms)
+    n_pixels = spectrum_count(dm)
     n_features = len(dm.ms.shared_mz_list)
     if n_pixels < 5 or n_features == 0:
         raise ValueError("3-D UMAP requires at least 5 spectra and a non-empty m/z axis")
@@ -404,6 +572,10 @@ def plot_hpc_umap(dm, **kwargs) -> None:
     """聚类和预览共用的 UMAP 诊断开关，保留旧镜像的调用方式。"""
     from massflow.segmentation import plot_umap_image  # pylint: disable=import-outside-toplevel
 
+    params = signature(plot_umap_image).parameters
+    if "umap_anchor_sample_size" in kwargs and "umap_anchor_sample_size" not in params:
+        kwargs.pop("umap_anchor_sample_size")
+
     if os.environ.get("UMAP_VERBOSE", "1") == "0":
         plot_umap_image(dm, **kwargs)
         return
@@ -411,7 +583,7 @@ def plot_hpc_umap(dm, **kwargs) -> None:
     logger.info("UMAP diagnostics massflow=%s image_git_sha=%s memory_limit_mb=%s cgroup=%s",
                 version("massflow"), os.environ.get("IMAGE_GIT_SHA"),
                 os.environ.get("MEMORY_LIMIT_MB"), _cgroup_memory())
-    if "umap_verbose" in signature(plot_umap_image).parameters:
+    if "umap_verbose" in params:
         kwargs["umap_verbose"] = True
     else:
         # 已发布的 massflow 0.1.3 尚无 umap_verbose，仍可从作业侧定位长耗时阶段。
@@ -444,7 +616,8 @@ def _run_umap(local_source: str, work_dir: Path) -> dict:
             dm,
             save_matrix="zarr",
             sample_ratio=sampling["ratio"],
-            transform_batch_size=1024,
+            transform_batch_size=sampling["transform_batch_size"],
+            umap_anchor_sample_size=sampling["anchor_sample_size"],
             output_path=str(work_dir / "umap_image.jpg"),
         )
     finally:

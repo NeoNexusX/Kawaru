@@ -22,7 +22,12 @@ from contextlib import chdir, closing
 from pathlib import Path
 
 import hpc_runtime as runtime
-from clustering_umap_kmeans import plot_hpc_umap, select_umap_sampling
+from clustering_umap_kmeans import (
+    drop_file_cache,
+    plot_hpc_umap,
+    select_umap_sampling,
+    spectrum_count,
+)
 from hpc_io import (
     download_object,
     missing_oss_environment,
@@ -96,6 +101,8 @@ def main() -> int:
         local_imzml = work_root / "input.imzML"
         download_object(imzml_meta, local_imzml, work_root)
         download_object(ibd_meta, local_imzml.with_suffix(".ibd"), work_root)
+        # 下载的 .ibd 文件缓存同样计入容器内存配额，在 UMAP 分配前提示内核回收。
+        drop_file_cache(work_root)
         output = work_root / "images"
         output.mkdir()
         stage = "generate_preview"
@@ -140,13 +147,18 @@ def _generate_preview(local_imzml: Path, output: Path, mode: str, file_id: int) 
         cmap = _pick_cmap(file_id) if mode == "feature" else random.choice(PREVIEW_CMAPS)
         sampling = None
         if mode == "feature" and continuous:
-            spectrum_count = len(dm.ms)
+            total_spectra = spectrum_count(dm)
             mz_axis = dm.ms.shared_mz_list
-            if spectrum_count >= 5 and mz_axis is not None and len(mz_axis) > 0:
-                sampling = select_umap_sampling(spectrum_count, len(mz_axis))
+            if total_spectra >= 5 and mz_axis is not None and len(mz_axis) > 0:
+                sampling = select_umap_sampling(total_spectra, len(mz_axis))
                 if sampling["samples"] >= 5:
-                    plot_hpc_umap(dm, output_path=str(output / "preview.jpg"),
-                                  sample_ratio=sampling["ratio"])
+                    plot_hpc_umap(
+                        dm,
+                        output_path=str(output / "preview.jpg"),
+                        sample_ratio=sampling["ratio"],
+                        transform_batch_size=sampling["transform_batch_size"],
+                        umap_anchor_sample_size=sampling["anchor_sample_size"],
+                    )
                     plot_tic_image(dm, output_path=str(output / "preview_2.jpg"), cmap=cmap)
                     mz = float(mz_axis[random.randrange(len(mz_axis))])
                     plot_ion_image(dm, mz=mz, mz_tolerance=0.1,

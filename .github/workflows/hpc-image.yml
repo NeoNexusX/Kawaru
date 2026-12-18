@@ -59,6 +59,7 @@ jobs:
         uses: docker/metadata-action@v5
         with:
           images: ${{ env.ACR_IMAGE }}
+          flavor: latest=false
           tags: |
             type=sha,format=long
             type=ref,event=tag
