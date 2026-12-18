@@ -104,7 +104,23 @@ ehpc:
   strategies:
     compute:
       input_range_gib: [0, 200]
-    memory: {}
+    memory:
+      umap_peak_model:
+        base_overhead_mib: 1400
+        nn_spectra_coeff: 3
+        nn_matrix_coeff: 2.05
+        anc_spectra_coeff: 1
+        anc_matrix_coeff: 1.05
+        anchor_rows_by_memory:
+          - {max_memory_mib: 4096, rows: 1024}
+          - {max_memory_mib: 8192, rows: 2048}
+          - {rows: 4096}
+        anchor_factor_small: 4.25
+        anchor_factor_large: 5.25
+        sq8_min_features: 512
+        sq8_max_features: 65793
+        sq8_matrix_ratio: 0.50
+        sq8_max_spectra: 50000
   tasks:
     raw_convert:
       type: compute

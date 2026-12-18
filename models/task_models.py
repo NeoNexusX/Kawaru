@@ -18,7 +18,7 @@ class _TaskParams(BaseModel):
 
     input_bytes: int = Field(
         ge=0,
-        description="输入总字节数（必填）；EHPC 按它算资源（内存型另用 matrix_bytes）",
+        description="输入总字节数（必填）；EHPC 按它算计算型资源（内存型另用 N/F）",
     )
 
 
@@ -67,11 +67,15 @@ class ClusteringParams(_TaskParams):
 
     run_id: int
     source_zarr_path: str
-    # 完整 float32 矩阵 N × P × 4：内存型按它选档（镜像预算也按矩阵算），
-    # 而不是 zarr 总大小。API 在提交前读取 zarr 元数据，因此这里是必填。
-    matrix_bytes: int = Field(
-        ge=0,
-        description="完整 float32 矩阵字节数（N × P × 4），内存型选档用",
+    # 源 zarr 的 N（axes/coordinates shape[0]）与 F（axes/mz shape[0]）：
+    # 镜像全量拟合峰值预算与后端内存型选档都用这两个值。
+    spectrum_count: int = Field(
+        ge=1,
+        description="总光谱数 N（axes/coordinates/zarr.json shape[0]）",
+    )
+    feature_count: int = Field(
+        ge=1,
+        description="共享 m/z 特征数 F（axes/mz/zarr.json shape[0]）",
     )
 
 

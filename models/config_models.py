@@ -251,6 +251,64 @@ class EhpcBaseSettings(BaseModel):
         return sorted(set(value))
 
 
+class UmapPeakAnchorRowsSettings(BaseModel):
+    """UMAP 全量拟合峰值模型：候选内存档 → 锚点子矩阵行数分档。"""
+    model_config = ConfigDict(extra="forbid")
+    max_memory_mib: float | None = Field(
+        default=None, gt=0,
+        description="候选内存档 R 的上界（MiB，含）；None 表示兜底档",
+    )
+    rows: int = Field(gt=0, description="该内存档使用的锚点子矩阵行数 A")
+
+
+class UmapPeakModelSettings(BaseModel):
+    """内存型 Zarr UMAP 全量拟合峰值模型常量（与镜像版本同步）。"""
+    model_config = ConfigDict(extra="forbid")
+    base_overhead_mib: float = Field(default=1400, ge=0, description="P_NN / P_anc 共同的基础内存开销（MiB）")
+    nn_spectra_coeff: float = Field(default=3, ge=0, description="P_NN 中 N/1024 项的系数")
+    nn_matrix_coeff: float = Field(default=2.05, ge=0, description="P_NN 中矩阵大小（MiB）项的系数")
+    anc_spectra_coeff: float = Field(default=1, ge=0, description="P_anc 中 N/1024 项的系数")
+    anc_matrix_coeff: float = Field(default=1.05, ge=0, description="P_anc 中矩阵大小（MiB）项的系数")
+    anchor_rows_by_memory: list[UmapPeakAnchorRowsSettings] = Field(
+        default_factory=lambda: [
+            UmapPeakAnchorRowsSettings(max_memory_mib=4096, rows=1024),
+            UmapPeakAnchorRowsSettings(max_memory_mib=8192, rows=2048),
+            UmapPeakAnchorRowsSettings(rows=4096),
+        ],
+        description="锚点子矩阵行数分档：按候选内存档取第一个 max_memory_mib 未超限的档；最后一项须为 None 兜底",
+    )
+    anchor_factor_small: float = Field(default=4.25, ge=0, description="N <= A 时锚点倍率 k_a")
+    anchor_factor_large: float = Field(default=5.25, ge=0, description="N > A 时锚点倍率 k_a")
+    sq8_min_features: int = Field(default=512, ge=0, description="启用 E_sq8 的最小共享特征数 F")
+    sq8_max_features: int = Field(default=65793, ge=0, description="启用 E_sq8 的最大共享特征数 F")
+    sq8_matrix_ratio: float = Field(default=0.50, ge=0, description="E_sq8 中 0.50 × M 项的系数")
+    sq8_max_spectra: int = Field(default=50000, ge=0, description="E_sq8 中 min(N, 该值) 的谱数上限")
+
+    @field_validator("anchor_rows_by_memory")
+    @classmethod
+    def _anchor_tiers_ordered(cls, value: list[UmapPeakAnchorRowsSettings]) -> list[UmapPeakAnchorRowsSettings]:
+        if not value:
+            raise ValueError("anchor_rows_by_memory must not be empty")
+        bounds: list[float] = []
+        for index, tier in enumerate(value):
+            if tier.max_memory_mib is None:
+                if index != len(value) - 1:
+                    raise ValueError("only the last anchor_rows_by_memory entry may omit max_memory_mib")
+            else:
+                if index == len(value) - 1:
+                    raise ValueError("last anchor_rows_by_memory entry must omit max_memory_mib (fallback)")
+                bounds.append(tier.max_memory_mib)
+        if any(b >= next_b for b, next_b in zip(bounds, bounds[1:])):
+            raise ValueError("anchor_rows_by_memory max_memory_mib must be strictly ascending")
+        return value
+
+    @model_validator(mode="after")
+    def _sq8_feature_range(self) -> "UmapPeakModelSettings":
+        if self.sq8_min_features > self.sq8_max_features:
+            raise ValueError("sq8_min_features must be <= sq8_max_features")
+        return self
+
+
 class EhpcStrategySettings(BaseModel):
     """某一类任务的资源策略参数（ehpc.strategies.<type>）。
 
@@ -259,9 +317,9 @@ class EhpcStrategySettings(BaseModel):
     system_disk_ratio 为倍率数组：[0] 默认倍率，[1] 输出 ion_image_zarr 时倍率
     （raw_convert continuous 数据；预处理启用 peak_align 或 continuous 且未启用 peak_pick）。
     计算型档位取 cpu_levels[1:]（当前 4/8/12/16 核），按输入范围线性升级。
-    内存型选档用完整 float32 矩阵字节数（N × P × 4，API 层读 zarr 元数据），预算公式为
-    实测拟合版本：拟合矩阵预算 = floor((内存 MiB × usable_ratio − overhead) / 每 MiB 矩阵占用)。
-    预算常量（budget_*）随镜像版本同步。
+    内存型按源 zarr 的 N（总光谱数）/ F（共享特征数）与镜像全量拟合峰值模型选档：
+    peak_full_mib(N, F, R) <= budget_usable_ratio × R；模型常量见 umap_peak_model；
+    都不满足时用最大配置（镜像自动抽样）。
     """
     model_config = ConfigDict(extra="forbid")
     input_range_gib: tuple[float, float] | None = Field(
@@ -270,13 +328,15 @@ class EhpcStrategySettings(BaseModel):
     )
     system_disk_min: int = Field(default=100, ge=10, description="系统盘下限（GiB）")
     system_disk_ratio: list[float] = Field(
-        default_factory=lambda: [2.0, 4.0],
+        default_factory=lambda: [2.0, 6.0],
         description="系统盘倍率数组：[0] 默认倍率，[1] 输出 ion_image_zarr 时倍率（raw_convert continuous / 预处理）",
     )
-    budget_usable_ratio: float = Field(default=0.95, gt=0, le=1, description="可用内存比例（镜像实测拟合）")
-    budget_overhead_mib: float = Field(default=1300, ge=0, description="固定开销（MiB，镜像实测拟合）")
-    budget_mib_per_matrix_mib: float = Field(default=2.55, gt=0, description="每 MiB 未压缩矩阵占用的内存（MiB，镜像实测拟合）")
-    zarr_per_matrix: float = Field(default=2.0, gt=0, description="zarr 双份存储：仅用于系统盘 D 估算；内存选档直接用 matrix_bytes")
+    budget_usable_ratio: float = Field(default=0.95, gt=0, le=1, description="内存型全量拟合峰值上限系数（peak_full <= usable_ratio × R）")
+    umap_peak_model: UmapPeakModelSettings = Field(
+        default_factory=UmapPeakModelSettings,
+        description="内存型全量拟合峰值模型拟合常量（随镜像版本同步）",
+    )
+    zarr_per_matrix: float = Field(default=2.0, gt=0, description="zarr 双份存储：仅用于内存型系统盘 D 估算")
 
     @field_validator("input_range_gib")
     @classmethod

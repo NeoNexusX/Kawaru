@@ -17,7 +17,7 @@ from api_services.processing_service import (
     get_origin_for_processing,
     get_process_run_by_id,
     get_user_runs,
-    get_zarr_matrix_bytes,
+    get_zarr_matrix_shape,
     reserve_processing_quota,
     rollback_clustering_run,
     rollback_process_run,
@@ -321,9 +321,9 @@ async def create_clustering_task(
                 **run_record.model_dump(), source_file_public_id=source_file_public_id,
             )
 
-        # 完整矩阵大小（N × P × 4）：镜像按它算拟合预算，内存型按它选档。
-        # 放在抢占之前：读不到元数据直接返回错误，不留下卡住的状态
-        matrix_bytes = await get_zarr_matrix_bytes(run_record.out_path)  # type: ignore[arg-type]
+        # 源 zarr 元数据：N/F 用于内存型选档。放在抢占之前：读不到元数据直接返回错误，
+        # 不留下卡住的状态
+        spectrum_count, feature_count = await get_zarr_matrix_shape(run_record.out_path)  # type: ignore[arg-type]
 
         # 条件抢占：仅 clustering_status 为空时置 PROCESSING。抢不到说明并发请求
         # 已提交或状态已变化，重新读取后按幂等语义返回，不重复投递作业。
@@ -355,7 +355,8 @@ async def create_clustering_task(
             run_id=run_id,
             source_zarr_path=run_record.out_path, #type: ignore
             input_bytes=run_record.output_size,
-            matrix_bytes=matrix_bytes,
+            spectrum_count=spectrum_count,
+            feature_count=feature_count,
         ))
 
         return response
