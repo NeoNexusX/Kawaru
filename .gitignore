@@ -216,3 +216,7 @@ config.yaml
 # logs
 kawaru_logs/
 *logs
+
+# Local datasets and independent checkout
+/dbexample/
+/kawaru-refdb/
