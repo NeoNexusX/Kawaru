@@ -25,5 +25,6 @@ COLLECTION_JSON_FILTER_FIELDS = (
     "tissue_modification",
     "polarity",
     "ionisation_source",
+    "instrument_model",
     "analyzer",
 )

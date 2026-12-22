@@ -372,7 +372,7 @@ async def patch_file_metadata(
     【文件元数据修改接口】
 
     功能:部分更新文件元数据,只改请求中出现的字段
-    可改:样本属性、仪器参数(polarity/ionisation_source/analyzer/像素尺寸/resolving_power/mz)
+    可改:样本属性、仪器参数(polarity/ionisation_source/instrument_model/analyzer/像素尺寸/resolving_power/mz)
     禁改:is_public(走 set_public 专用接口,公开不可逆)、spectrum_mode/storage_mode(描述文件自身格式)、
     experiment_type、filename 及系统字段
 

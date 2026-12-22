@@ -14,6 +14,7 @@ from sqlalchemy import JSON, Column, Text
 from pydantic import StringConstraints, field_validator, model_validator
 from sqlmodel import Field, SQLModel
 
+from constants.legacy_instruments import split_analyzers
 from models.file_models import FilePublic
 from tools import generate_public_id, utc_time
 
@@ -72,6 +73,7 @@ class DataCollectionInDB(SQLModel, table=True):
     # 数值型仪器参数不落库，需要时由成员文件实时聚合）
     polarity: list[str] = Field(default_factory=list, sa_column=Column(JSON, nullable=False, default=list))
     ionisation_source: list[str] = Field(default_factory=list, sa_column=Column(JSON, nullable=False, default=list))
+    instrument_model: list[str] = Field(default_factory=list, sa_column=Column(JSON, nullable=False, default=list))
     analyzer: list[str] = Field(default_factory=list, sa_column=Column(JSON, nullable=False, default=list))
 
     created_at: datetime = Field(default_factory=utc_time, index=True)
@@ -116,6 +118,7 @@ COLLECTION_LIST_FIELDS = (
     "tissue_modification",
     "polarity",
     "ionisation_source",
+    "instrument_model",
     "analyzer",
 )
 
@@ -125,6 +128,14 @@ class _CollectionListNormalizer:
 
     非列表/非字符串元素原样返回，交给后续 list[str] 校验报 422。
     """
+
+    @model_validator(mode="after")
+    def _split_legacy_models(self):
+        if self.analyzer and "instrument_model" not in self.model_fields_set:
+            models, analyzers = split_analyzers(self.analyzer)
+            if models:
+                self.instrument_model, self.analyzer = models, analyzers
+        return self
 
     @field_validator(*COLLECTION_LIST_FIELDS, mode="before")
     @classmethod
@@ -164,6 +175,7 @@ class CollectionCreate(_CollectionListNormalizer, SQLModel):
     tissue_modification: list[str] = Field(default_factory=list)
     polarity: list[str] = Field(default_factory=list)
     ionisation_source: list[str] = Field(default_factory=list)
+    instrument_model: list[str] = Field(default_factory=list)
     analyzer: list[str] = Field(default_factory=list)
     file_public_ids: list[str] = Field(default_factory=list, description="初始成员文件 public_id，数组顺序即初始顺序")
 
@@ -191,6 +203,7 @@ class CollectionPatch(_CollectionListNormalizer, SQLModel):
     tissue_modification: list[str] | None = Field(default=None)
     polarity: list[str] | None = Field(default=None)
     ionisation_source: list[str] | None = Field(default=None)
+    instrument_model: list[str] | None = Field(default=None)
     analyzer: list[str] | None = Field(default=None)
 
     @model_validator(mode="after")
@@ -236,6 +249,7 @@ class CollectionPublic(SQLModel):
     tissue_modification: list[str]
     polarity: list[str]
     ionisation_source: list[str]
+    instrument_model: list[str]
     analyzer: list[str]
     member_count: int = Field(default=0, description="成员数（实时聚合）")
     total_size: int = Field(default=0, description="成员文件总大小（实时聚合）")

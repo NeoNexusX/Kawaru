@@ -75,6 +75,7 @@ class FileFilter(MultiValueFilter):
     solvent: list[str] | None = Field(default=None, description="使用溶剂")
     polarity: list[str] | None = Field(default=None, description="极性")
     ionisation_source: list[str] | None = Field(default=None, description="电离源")
+    instrument_model: list[str] | None = Field(default=None, description="仪器型号")
     analyzer: list[str] | None = Field(default=None, description="质量分析器")
 
 
@@ -112,6 +113,7 @@ class CollectionFilter(MultiValueFilter):
     tissue_modification: list[str] | None = Field(default=None, description="组织修饰方式")
     polarity: list[str] | None = Field(default=None, description="极性")
     ionisation_source: list[str] | None = Field(default=None, description="电离源")
+    instrument_model: list[str] | None = Field(default=None, description="仪器型号")
     analyzer: list[str] | None = Field(default=None, description="质量分析器")
 
 

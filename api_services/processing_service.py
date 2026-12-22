@@ -528,6 +528,7 @@ async def get_origin_for_processing(
     metadata = {
         "filename": file_record.filename,                       # Zarr: 原始文件名
         "ionisation_source": file_record.ionisation_source or "", # Zarr: 离子源类型（如 MALDI、ESI）
+        "instrument_model": file_record.instrument_model or "",
         "analyzer": file_record.analyzer or "",                 # Zarr: 质量分析器类型（如 TOF、Orbitrap）
         "pixel_size_horizontal": file_record.pixel_size_horizontal or 0.0,  # Zarr: 水平像素尺寸 (μm)
         "pixel_size_vertical": file_record.pixel_size_vertical or 0.0,      # Zarr: 垂直像素尺寸 (μm)

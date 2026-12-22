@@ -11,6 +11,7 @@ ALLOWED_FILE_CLASSIFY_FIELDS = {
     "solvent",
     "polarity",
     "ionisation_source",
+    "instrument_model",
     "analyzer",
     "spectrum_mode",
     "storage_mode",

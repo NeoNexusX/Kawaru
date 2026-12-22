@@ -24,6 +24,7 @@ from api_helpers.file_helper import (
 )
 from storage.oss.oss_storage import OssStorage
 
+from constants.legacy_instruments import split_analyzers
 from constants.file_constants import (
     ALLOWED_STORAGE_TYPES,
     MAX_SINGLE_FILE_SIZE_BYTES,
@@ -335,6 +336,7 @@ FILE_EXACT_FILTER_FIELDS = (
     "solvent",
     "polarity",
     "ionisation_source",
+    "instrument_model",
     "analyzer",
 )
 
@@ -368,7 +370,13 @@ def build_file_filters(filters: FileFilter) -> list[Any]:
     for field in FILE_EXACT_FILTER_FIELDS:
         values = getattr(filters, field)
         if values:
-            clauses.append(col(getattr(FileInDB, field)).in_(values))
+            clause = col(getattr(FileInDB, field)).in_(values)
+            # 旧筛选器可以在 analyzer 中同时传类型和型号，同字段仍按 OR。
+            if field == "analyzer":
+                models, _ = split_analyzers(values)
+                if models:
+                    clause = or_(clause, col(FileInDB.instrument_model).in_(models))
+            clauses.append(clause)
 
     return clauses
 
