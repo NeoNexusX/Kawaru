@@ -1,8 +1,9 @@
 from datetime import datetime
 from enum import Enum
-from pydantic import FiniteFloat
+from pydantic import FiniteFloat, model_validator
 from sqlmodel import Field, SQLModel, Relationship
 from sqlalchemy import Column, Integer, BigInteger, Float
+from constants.legacy_instruments import legacy_instrument
 from tools import generate_public_id, utc_time
 from boot.config import get_config
 from models.link_models import UserFileLink
@@ -64,6 +65,7 @@ class FileBase(SQLModel):
     #质谱相关系数
     polarity: str = Field(default="",description="极性 (Polarity), 如 positive, negative",max_length=sample_config.max_polarity_length,)
     ionisation_source: str = Field(default="",description="电离源, 如 MALDI, ESI, DESI",max_length=sample_config.max_ionisation_source_length,)
+    instrument_model: str = Field(default="", description="仪器型号", max_length=sample_config.max_instrument_types_length)
     analyzer: str = Field(default="",description="质量分析器 (Analyzer), 如 TOF, Orbitrap, FTICR",max_length=sample_config.max_analyzer_length,)
     pixel_size_horizontal: float = Field(default=0.0,description="像素尺寸 - 水平方向 (Pixel Size, Horizontal)，单位通常为微米 (µm)",
                                          sa_column=Column(Float, nullable=False, default=0.0),)
@@ -75,14 +77,25 @@ class FileBase(SQLModel):
                       sa_column=Column(Float, nullable=False, default=0.0),)
 
 
-class FileCreate(FileBase):
+class _InstrumentInput:
+    @model_validator(mode="after")
+    def _split_legacy_model(self):
+        if "instrument_model" in self.model_fields_set:
+            if self.instrument_model is None:
+                raise ValueError("instrument_model must not be null")
+        elif match := legacy_instrument(self.analyzer):
+            self.instrument_model, self.analyzer = match
+        return self
+
+
+class FileCreate(_InstrumentInput, FileBase):
     """创建文件时的请求模型"""
 
 
-class FilePatch(SQLModel):
+class FilePatch(_InstrumentInput, SQLModel):
     """修改文件元数据的请求模型（部分更新，只改请求中出现的字段）
 
-    可改范围：样本属性 + 仪器参数（极性/电离源/分析器/像素尺寸/分辨率/m/z）。
+    可改范围：样本属性 + 仪器参数（极性/电离源/仪器型号/分析器/像素尺寸/分辨率/m/z）。
     公开状态（is_public）不在修改范围：仅允许 False→True 的单向变更，
     走 set_public 专用接口。
     禁改：spectrum_mode / storage_mode（描述 imzML 文件自身的数据格式；上传完成回调
@@ -103,6 +116,7 @@ class FilePatch(SQLModel):
     # 仪器参数
     polarity: str | None = Field(default=None, max_length=sample_config.max_polarity_length)
     ionisation_source: str | None = Field(default=None, max_length=sample_config.max_ionisation_source_length)
+    instrument_model: str | None = Field(default=None, max_length=sample_config.max_instrument_types_length)
     analyzer: str | None = Field(default=None, max_length=sample_config.max_analyzer_length)
     # 数值型仪器参数须为非负有限数（0 即未填写，与入库默认值一致）。
     # 拒绝 NaN/Infinity：请求体 JSON 解析会接受这两个字面量，但数据库存不了
