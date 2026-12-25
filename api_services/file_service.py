@@ -24,12 +24,13 @@ from api_helpers.file_helper import (
 )
 from storage.oss.oss_storage import OssStorage
 
+from constants.legacy_instruments import split_analyzers
 from constants.file_constants import (
     ALLOWED_STORAGE_TYPES,
     MAX_SINGLE_FILE_SIZE_BYTES,
     OSS_BUCKET_NAME,
+    OSS_CDN_DOMAIN,
     OSS_REGION_ID,
-    SIGNED_URL_EXPIRE_SECONDS,
 )
 from exceptions import (
     duplicate_file_exception,
@@ -38,6 +39,7 @@ from exceptions import (
     file_persist_failed_exception,
     invalid_request_parameters_exception,
     invalid_user_for_file_list_sync_exception,
+    cdn_domain_unavailable_exception,
     user_file_limit_exception,
 )
 from exceptions.common_exceptions import internal_server_error_exception
@@ -334,6 +336,7 @@ FILE_EXACT_FILTER_FIELDS = (
     "solvent",
     "polarity",
     "ionisation_source",
+    "instrument_model",
     "analyzer",
 )
 
@@ -367,7 +370,13 @@ def build_file_filters(filters: FileFilter) -> list[Any]:
     for field in FILE_EXACT_FILTER_FIELDS:
         values = getattr(filters, field)
         if values:
-            clauses.append(col(getattr(FileInDB, field)).in_(values))
+            clause = col(getattr(FileInDB, field)).in_(values)
+            # 旧筛选器可以在 analyzer 中同时传类型和型号，同字段仍按 OR。
+            if field == "analyzer":
+                models, _ = split_analyzers(values)
+                if models:
+                    clause = or_(clause, col(FileInDB.instrument_model).in_(models))
+            clauses.append(clause)
 
     return clauses
 
@@ -560,7 +569,7 @@ async def update_file_metadata(
 
     只改请求中出现的字段（exclude_unset）；可改范围见 FilePatch 注释。
     公开状态（is_public）不在修改范围，走 set_public 专用接口（公开不可逆）。
-    spectrum_mode / storage_mode 的合法取值由请求模型 Literal 约束（非法值 422）。
+    数值型仪器参数的取值范围（非负有限数）由请求模型约束（非法值 422）。
     """
     updates = patch.model_dump(exclude_unset=True)
 
@@ -572,15 +581,13 @@ async def update_file_metadata(
 async def update_download_stats(
     session: AsyncSession,
     file_record: FileInDB,
-    current_user: UserInDB | None = None,
+    current_user: UserInDB,
 ) -> None:
     """
     更新下载统计（原子操作，防止并发丢失更新）
 
     使用数据库级别的 UPDATE SET field = field + 1，
     避免 ORM read-modify-write 模式在高并发下的竞态条件。
-
-    current_user 为空时（免登录下载）只更新文件维度的统计，跳过用户已用下载次数。
     """
     now = utc_time()
     assert file_record.file_id is not None
@@ -595,8 +602,8 @@ async def update_download_stats(
         "last_downloaded_at", now, pk_column="file_id",
     )
 
-    # 原子递增用户已用下载次数（仅登录用户）
-    if current_user is not None and current_user.id is not None:
+    # 原子递增用户已用下载次数
+    if current_user.id is not None:
         await atomic_increment(
             session, UserInDB, current_user.id,
             "download_used",
@@ -827,22 +834,26 @@ async def prepare_download_raw_oss(
     file_record: FileInDB,
 ) -> list[OssDownloadFile]:
     """
-    直链下载：不打包，为 origin 的 imzML/ibd 各签一个预签名 URL。
+    为 origin 的 imzML/ibd 生成 CDN 直链。
 
-    - 复用 OssStorage.sign_download_url（零改动），下载名由 OSS 对象 basename 决定，
-      imzML/ibd 同 stem 配对天然保留。
+    - 下载名沿用 OSS 对象的文件名，保留 imzML/ibd 的同名配对。
     - 不触碰 file_record.path —— 避免被 cleanup_source_zips 误删 origin 永久文件。
     """
+    if not OSS_CDN_DOMAIN:
+        raise cdn_domain_unavailable_exception
+
     origin = await assert_origin_files_ready(session, file_record)
-
-    imzml_url = await OssStorage.sign_download_url(origin.imzml_path, expires=SIGNED_URL_EXPIRE_SECONDS)
-    ibd_url = await OssStorage.sign_download_url(origin.ibd_path, expires=SIGNED_URL_EXPIRE_SECONDS)
-    if not imzml_url or not ibd_url:
-        raise file_content_missing_exception
-
     return [
-        OssDownloadFile(filename=Path(origin.imzml_path).name, url=imzml_url, size=origin.imzml_size),
-        OssDownloadFile(filename=Path(origin.ibd_path).name, url=ibd_url, size=origin.ibd_size),
+        OssDownloadFile(
+            filename=Path(origin.imzml_path).name,
+            url=OssStorage.prepare_download_url(origin.imzml_path, OSS_CDN_DOMAIN),
+            size=origin.imzml_size,
+        ),
+        OssDownloadFile(
+            filename=Path(origin.ibd_path).name,
+            url=OssStorage.prepare_download_url(origin.ibd_path, OSS_CDN_DOMAIN),
+            size=origin.ibd_size,
+        ),
     ]
 
 

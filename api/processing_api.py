@@ -1,7 +1,7 @@
 """
 Processing API — API 入口层
 """
-import json
+from datetime import datetime
 from typing import Annotated
 
 from fastapi import Depends, Query
@@ -11,12 +11,15 @@ from api_services.composite_service import mark_run_for_deletion
 from api_services.file_service import get_file_record_by_public_id, get_public_ids_by_file_ids
 from api_services.processing_service import (
     assert_zarr_folder_access,
+    claim_clustering_run,
     create_process_run,
     create_raw_convert_run,
     get_origin_for_processing,
     get_process_run_by_id,
     get_user_runs,
-    mark_clustering_run,
+    get_zarr_matrix_shape,
+    reserve_processing_quota,
+    rollback_clustering_run,
     rollback_process_run,
     validate_process_request,
     validate_clustering_request,
@@ -24,10 +27,8 @@ from api_services.processing_service import (
 from api_helpers.processing_helper import assert_run_ownership
 from api.user_api import token_authen
 from database.db import AsyncSessionDep
-from database.redis_client import redis_client
 from exceptions.experiment_exceptions import invalid_process_request_exception
 from exceptions.common_exceptions import internal_server_error_exception
-from constants.file_constants import OSS_BUCKET_NAME, OSS_REGION_ID, OSS_DOWNLOAD_STS_TOKEN_EXPIRE_SECONDS, ZARR_STS_CACHE_TTL_SECONDS
 from models.file_models import ZarrFolderAccess
 from models.user_models import UserInDB
 from models.filter_models import ListDataResponse, PaginationMeta, RunFilter
@@ -39,8 +40,10 @@ from models.processing_models import (
 )
 from storage.oss.oss_storage import OssStorage
 
-from background.processing_background import trigger_fc_algorithm_task, trigger_fc_raw_convert_task, trigger_fc_clustering_task
+from background.processing_background import dispatch
+from models.task_models import AlgorithmParams, ClusteringParams, RawConvertParams
 from background.file_background import delete_objects_task
+from tools import utc_time
 from tools.logger import get_logger
 
 logger = get_logger("api.processing_api")
@@ -51,7 +54,7 @@ async def create_algorithm_task(
     current_user: Annotated[UserInDB, Depends(token_authen)],
     async_session: AsyncSessionDep,
 ) -> ExperimentProcessRunPublic:
-    """创建算法处理任务 — 写 DB + 异步触发 FC"""
+    """创建算法处理任务 — 写 DB + 异步提交 E-HPC 作业"""
     run_record = None
     try:
         # 1. 纯校验（配额、算法配置）
@@ -64,12 +67,18 @@ async def create_algorithm_task(
         # commit 后 ORM 对象属性过期（expire_on_commit），异步会话下不能再惰性加载，先取出响应所需字段
         filename, file_public_id = file_record.filename, file_record.public_id
         file_id = file_record.file_id
+        storage_mode = file_record.storage_mode
         assert file_id is not None
         origin, _, metadata, _ = await get_origin_for_processing(
             async_session, file_id, current_user, allow_public=True,
         )
 
         assert current_user.id is not None
+        # 3. 原子预占 1 次处理配额（最终闸门；validate_process_request 只是快速预检）
+        if not await reserve_processing_quota(async_session, current_user.id):
+            logger.warning("processing quota reservation failed user=%s", current_user.id)
+            raise invalid_process_request_exception
+
         run_record = await create_process_run(
             async_session, origin, body.algorithms, current_user.id,
         )
@@ -82,14 +91,16 @@ async def create_algorithm_task(
         await async_session.refresh(run_record)
         await async_session.refresh(origin)
 
-        # 异步触发 FC 函数执行算法处理
-        trigger_fc_algorithm_task.delay( # type: ignore
-            run_id=run_record.id,
+        # 异步提交算法处理作业（API 层构造并校验载荷，Worker 提交 E-HPC）
+        dispatch(AlgorithmParams(
+            run_id=run_record.id, # type: ignore
             imzml_path=origin.imzml_path,
-            config_json=run_record.params_json,
+            config_json=run_record.params_json, #type: ignore
             output_path=oss_output_path,
             metadata=metadata,
-        )
+            input_bytes=origin.imzml_size + origin.ibd_size,
+            storage_mode=storage_mode,
+        ))
 
         return ExperimentProcessRunPublic(
             **run_record.model_dump(), filename=filename, source_file_public_id=file_public_id,
@@ -108,7 +119,7 @@ async def create_raw_convert_task(
     current_user: Annotated[UserInDB, Depends(token_authen)],
     async_session: AsyncSessionDep,
 ) -> ExperimentProcessRunPublic:
-    """创建 raw_convert 直转任务 — 写 DB + 异步触发 FC fc-raw-convert"""
+    """创建 raw_convert 直转任务 — 写 DB + 异步提交 E-HPC 作业"""
     run_record = None
     try:
         # 1. API 层换算 public_id → file_id（缺失/删除流程 404 口径不变），
@@ -118,6 +129,7 @@ async def create_raw_convert_task(
         # commit 后 ORM 对象属性过期（expire_on_commit），异步会话下不能再惰性加载，先取出所需字段
         filename, file_public_id = file_record.filename, file_record.public_id
         file_id, default_run_id = file_record.file_id, file_record.default_run_id
+        storage_mode = file_record.storage_mode
         assert file_id is not None
         origin, _, metadata, _ = await get_origin_for_processing(
             async_session, file_id, current_user,
@@ -160,14 +172,16 @@ async def create_raw_convert_task(
         await async_session.refresh(run_record)
         await async_session.refresh(origin)
 
-        # 3. 异步触发 FC raw_convert 函数
-        trigger_fc_raw_convert_task.delay(  # type: ignore
-            run_id=run_record.id,
+        # 3. 异步提交 raw_convert 作业（API 层构造并校验载荷，Worker 提交 E-HPC）
+        dispatch(RawConvertParams(
+            run_id=run_record.id, #type: ignore
             imzml_path=origin.imzml_path,
             ibd_path=origin.ibd_path,
             output_path=oss_output_path,
             metadata=metadata,
-        )
+            input_bytes=origin.imzml_size + origin.ibd_size,
+            storage_mode=storage_mode,
+        ))
 
         return ExperimentProcessRunPublic(
             **run_record.model_dump(), filename=filename,
@@ -269,37 +283,17 @@ async def get_zarr_folder_access(
     """
     【zarr 文件夹访问接口】
 
-    返回文件夹路径和 OSS STS Token，前端凭此通过 OSS SDK 直连读取，
-    无需逐个文件签名，支持 Range 请求和 zarr 随机分块读取。
+    返回 zarr 结果根目录的 CDN URL（尾带 /），前端按 zarr 布局自行拼接
+    zarr.json、各 chunk 等对象路径后直接读取，无需 OSS STS 凭据。
 
     聚类结果写回算法处理结果 zarr 内部，统一返回 run_record.out_path。
     """
     run_record = await assert_zarr_folder_access(async_session, run_id, current_user)
 
     target_path = run_record.out_path
+    zarr_url = OssStorage.prepare_zarr_public_url(target_path)  # type: ignore
 
-    # Redis 缓存：同一 run_id 复用同一个 STS Token
-    cache_key = f"zarr_sts:{run_id}"
-    cached = await redis_client.get(cache_key)  # type: ignore
-    if cached:
-        return ZarrFolderAccess(**json.loads(cached))
-
-    expires = OSS_DOWNLOAD_STS_TOKEN_EXPIRE_SECONDS
-    sts_token = await OssStorage.get_zarr_read_sts_token(target_path, expires)  # type: ignore
-    if sts_token is None:
-        raise internal_server_error_exception
-
-    access = ZarrFolderAccess(
-        folder_path=target_path,  # type: ignore
-        bucket=OSS_BUCKET_NAME,           # type: ignore
-        region=OSS_REGION_ID,             # type: ignore
-        sts_token=sts_token,
-        expires_in=expires,
-    )
-
-    await redis_client.set(cache_key, access.model_dump_json(), ex=ZARR_STS_CACHE_TTL_SECONDS)  # type: ignore
-
-    return access
+    return ZarrFolderAccess(zarr_url=zarr_url)
 
 
 async def create_clustering_task(
@@ -308,6 +302,7 @@ async def create_clustering_task(
     async_session: AsyncSessionDep,
 ) -> ExperimentProcessRunPublic:
     """创建聚类分析任务 — 对已完成的算法 run 执行 UMAP/KMeans 聚类，结果写回源 zarr"""
+    claimed_at: datetime | None = None
     try:
         run_record = await validate_clustering_request(async_session, run_id, current_user)
         # 响应需要 source_file_public_id：API 层按 source_file_id 反查（service 只认 file_id）
@@ -326,26 +321,58 @@ async def create_clustering_task(
                 **run_record.model_dump(), source_file_public_id=source_file_public_id,
             )
 
-        # 标记聚类状态为 processing
-        await mark_clustering_run(async_session, run_record, status=ProcessingStatus.PROCESSING)
+        # 源 zarr 元数据：N/F 用于内存型选档。放在抢占之前：读不到元数据直接返回错误，
+        # 不留下卡住的状态
+        spectrum_count, feature_count = await get_zarr_matrix_shape(run_record.out_path)  # type: ignore[arg-type]
+
+        # 条件抢占：仅 clustering_status 为空时置 PROCESSING。抢不到说明并发请求
+        # 已提交或状态已变化，重新读取后按幂等语义返回，不重复投递作业。
+        claim_time = utc_time().replace(microsecond=0)
+        if not await claim_clustering_run(async_session, run_id, claim_time):
+            run_record = await get_process_run_by_id(async_session, run_id)
+            if run_record is None:
+                raise invalid_process_request_exception
+            # 身份映射可能返回旧对象，refresh 拿到并发请求写入的最新状态
+            await async_session.refresh(run_record)
+            return ExperimentProcessRunPublic(
+                **run_record.model_dump(), source_file_public_id=source_file_public_id,
+            )
+        claimed_at = claim_time
+
         await async_session.commit()
         await async_session.refresh(run_record)
+        # 用 DB 实际写入的 started_at 做 guard
+        claimed_at = run_record.clustering_started_at or claim_time
 
-        # 异步触发 FC 聚类函数（聚类结果写回 run_record.out_path 内部）
-        trigger_fc_clustering_task.delay(  # type: ignore
-            run_id=run_id,
-            source_zarr_path=run_record.out_path,
-        )
-
-        return ExperimentProcessRunPublic(
+        # 先构造响应再投递：dispatch 之后不再有可抛异常的代码，
+        # 避免「作业已入队但状态被回滚」。
+        response = ExperimentProcessRunPublic(
             **run_record.model_dump(), source_file_public_id=source_file_public_id,
         )
 
+        # 异步提交聚类作业（API 层构造并校验载荷，Worker 提交 E-HPC；结果写回源 zarr）
+        dispatch(ClusteringParams(
+            run_id=run_id,
+            source_zarr_path=run_record.out_path, #type: ignore
+            input_bytes=run_record.output_size,
+            spectrum_count=spectrum_count,
+            feature_count=feature_count,
+        ))
+
+        return response
+
     except HTTPException:
+        # 抢占成功但还没投递成功时复位
+        if claimed_at is not None:
+            await rollback_clustering_run(async_session, run_id, claimed_at)
         raise
     except Exception as e:
         logger.exception("create clustering task failed run_id=%s", run_id)
-        await async_session.rollback()
+        # dispatch 失败发生在 claim+commit 之后，rollback 撤不回已提交的状态：
+        # 复位为未执行，用户可立即重试（不复位会被 PROCESSING 幂等早退挡住，
+        # 只能等 stale 兜底标 FAILED 后由运维置空重跑）
+        if claimed_at is not None:
+            await rollback_clustering_run(async_session, run_id, claimed_at)
         raise internal_server_error_exception from e
 
 

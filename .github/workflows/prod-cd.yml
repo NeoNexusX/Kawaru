@@ -55,23 +55,23 @@ jobs:
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
 
-  # ② 部署到独立 prod 服务器：同步 compose → pull → up（不碰 .env / prod-config.yaml）
+  # ② 同步正式服 Compose 和代理规则，再拉取和启动主站
   deploy:
     needs: build
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
 
-      - name: Sync compose file to server
+      - name: Sync Compose and RefDB proxy config
         uses: appleboy/scp-action@v0.1.7
         with:
           host: ${{ secrets.PROD_SSH_HOST }}
           username: ${{ secrets.PROD_SSH_USER }}
           key: ${{ secrets.PROD_SSH_KEY }}
           port: 22
-          source: docker/docker-compose.prod.yml
+          source: "docker/docker-compose.prod.yml,docker/nginx/refdb.conf"
           target: /opt/kawaru-prod/
-          strip_components: 1            # 去掉 docker/ 前缀 → /opt/kawaru-prod/docker-compose.prod.yml
+          strip_components: 1            # 去掉 docker/ 前缀，保留 nginx/refdb.conf 路径
 
       - name: Pull & up
         uses: appleboy/ssh-action@v1.2.0

@@ -1,21 +1,20 @@
 #########################
 # OSS Storage - OSS 操作封装
-# 职责：上传/读取 STS、存在性检查、取大小、打标签、签名、删除
+# 职责：上传 STS、下载链接、存在性检查、取大小、打标签、删除
 # 全部在调用方进程内直接执行，不投递 Celery 任务、不轮询结果：
 # - 异步 OSS 客户端按调用创建、用完关闭（create_oss_client_context），
 #   API 进程与 Celery 任务（每个任务一个新事件循环）都能安全调用
-# - STS 走 SDK 原生异步接口 assume_role_async；签名为本地计算，不发网络请求
+# - 上传 STS 走 SDK 原生异步接口 assume_role_async
 #########################
 import asyncio
 import hashlib
 import json
 import os
-from datetime import datetime, timedelta
-from functools import cache
+from datetime import datetime
 from pathlib import Path
 from typing import Awaitable, TypeVar
+from urllib.parse import quote
 
-import alibabacloud_oss_v2 as oss
 from alibabacloud_credentials.client import Client as CredentialClient
 from alibabacloud_credentials.models import Config as CredentialConfig
 from alibabacloud_oss_v2 import (
@@ -45,9 +44,10 @@ from constants.file_constants import (
     OSS_UPLOAD_STS_TOKEN_EXPIRE_SECONDS,
     OSS_ZIP_STORAGE_ROOT,
 )
-from exceptions.oss_exceptions import oss_client_create_failed_exception, oss_timeout_exception
+from exceptions.file_exceptions import cdn_domain_unavailable_exception
+from exceptions.oss_exceptions import oss_timeout_exception
 from models.auth import OssStsToken
-from storage.oss.oss_client import create_oss_client_context, create_oss_sync_client
+from storage.oss.oss_client import create_oss_client_context
 from tools.logger import get_logger
 
 logger = get_logger("storage")
@@ -117,6 +117,22 @@ class OssStorage:
         return size or 0
 
     @staticmethod
+    async def get_json_object(file_path: str) -> dict | None:
+        """读取 OSS 上的小 JSON 对象（zarr 元数据等）。
+
+        仅“对象不存在 / JSON 非法”返回 None（调用方按 400 处理）；
+        超时抛 504，其他 OSS/网络错误原样上抛，避免把瞬时故障误报成客户端错误。
+        """
+        try:
+            return await asyncio.wait_for(
+                _get_json_object(file_path), timeout=OSS_DEFAULT_TIMEOUT_SECONDS,
+            )
+        except asyncio.TimeoutError as exc:
+            logger.error("get oss json object timed out after %ss: %s",
+                         OSS_DEFAULT_TIMEOUT_SECONDS, file_path)
+            raise oss_timeout_exception from exc
+
+    @staticmethod
     async def delete_file(file_path: str | list[str]) -> bool | None:
         """
         删除 OSS 文件，支持单个 key 或 key 列表。
@@ -154,48 +170,25 @@ class OssStorage:
         return await _wait_bounded(_put_object_tagging(file_path, tag), False, "tag oss file", file_path)
 
     @staticmethod
-    async def sign_download_url(file_path: str, expires: int) -> str | None:
-        """签名 OSS 文件下载 URL；失败返回 None。
-
-        presign 为纯本地签名计算，直接在当前协程内完成；保留 async 签名以兼容调用方的 await。
-        """
-        return _presign_get_url(file_path, expires)
+    def prepare_download_url(file_path: str, cdn_domain: str) -> str:
+        """返回 CDN 附件下载链接。"""
+        object_path = quote(file_path)
+        return f"{cdn_domain.rstrip('/')}/{object_path}?response-content-disposition=attachment"
 
     @staticmethod
-    async def get_zarr_read_sts_token(
-        folder_path: str,
-        expires: int = 3600,
-    ) -> OssStsToken | None:
-        """获取 zarr 文件夹只读 STS Token（如 "processed/run_a1b2c3_42.zarr"）；超时返回 None。"""
-        folder = folder_path.rstrip("/")
-        policy = {
-            "Version": "1",
-            "Statement": [
-                {
-                    "Effect": "Allow",
-                    "Action": ["oss:GetObject"],
-                    "Resource": [f"acs:oss:*:*:{OSS_BUCKET_NAME}/{folder}/*"]
-                },
-                {
-                    "Effect": "Allow",
-                    "Action": ["oss:ListObjects"],
-                    "Resource": [f"acs:oss:*:*:{OSS_BUCKET_NAME}"],
-                    "Condition": {
-                        "StringLike": {
-                            "oss:Prefix": [f"{folder}/*"]
-                        }
-                    }
-                }
-            ]
-        }
-        code = hashlib.md5(folder.encode()).hexdigest()[:8]
-        role_session_name = f"zarr-read-{code}-{datetime.now().timestamp()}"
+    def prepare_zarr_public_url(folder_path: str) -> str:
+        """生成 zarr 结果目录的 CDN 根 URL（尾带 /），与 RAW 下载共用 OSS_CDN_DOMAIN。
 
-        result = await _wait_bounded(
-            _assume_role(policy, role_session_name, expires),
-            None, "get zarr read sts token", folder_path,
-        )
-        return OssStsToken(**result) if result is not None else None
+        前端拿到根 URL 后按 Zarr 布局自行拼接对象路径（如 zarr.json、chunk key）。
+        未配置 CDN 域名时与 RAW 下载一致返回 503：Bucket 私有，不带签名的 OSS 直链读不到。
+        """
+        if not OSS_CDN_DOMAIN:
+            raise cdn_domain_unavailable_exception
+
+        root = (folder_path or "").strip().strip("/")
+        if not root:
+            raise ValueError("zarr folder path is empty")
+        return f"{OSS_CDN_DOMAIN.rstrip('/')}/{root}/"
 
 
 #########################
@@ -333,54 +326,46 @@ async def _head_object_size(file_path: str) -> int | None:
             return None
 
 
-@cache
-def _presign_client() -> oss.Client:
-    """presign 专用同步客户端（进程内复用）：presign 只做本地签名，不使用 HTTP 传输层。
+def _is_oss_not_found(exc: Exception) -> bool:
+    """判断 OSS 异常链是否为“对象不存在”（404 / NoSuchKey）。"""
+    current: object = exc
+    for _ in range(3):
+        if (getattr(current, "status_code", None) in (404, "404")
+                or getattr(current, "code", None) in ("NoSuchKey", "NoSuchObject")):
+            return True
+        unwrap = getattr(current, "unwrap", None)
+        if not callable(unwrap):
+            break
+        current = unwrap()
+    return "NoSuchKey" in str(exc) or "NoSuchObject" in str(exc)
 
-    创建失败抛异常，不进缓存，下次调用重试。
+
+async def _get_json_object(file_path: str) -> dict | None:
+    """读取 OSS 上的小 JSON 对象（如 zarr 元数据）。
+
+    只有“对象不存在 / JSON 非法”返回 None；超时、网络与服务端错误向上抛，
+    由调用方区分 4xx 数据错误与 5xx 服务错误。
+    只用于元数据级别的对象（几百字节），body 一次性读出，不走中转的流式路径。
     """
-    client = create_oss_sync_client()
-    if client is None:
-        raise oss_client_create_failed_exception
-    return client
-
-
-def _presign_get_url(file_path: str, expires: int) -> str | None:
-    """
-    签名OSS文件下载URL
-
-    presign 为纯本地签名计算（SDK 内部使用 _nopHttpClient，不发网络请求），
-    在事件循环内同步执行即可，不需要线程或 Celery。
-
-    :param file_path: OSS文件路径（如"folder/file.zip")
-    :param expires: 过期时间（秒），由调用方传入
-
-    :return: str 签名后的URL
-    """
-    try:
-        # 获取bucket名称
-        bucket_name = OSS_BUCKET_NAME
-        if not bucket_name:
-            logger.error("oss bucket name not set")
+    async with create_oss_client_context() as oss_client:
+        if not OSS_BUCKET_NAME:
+            raise ValueError("oss bucket name not set")
+        try:
+            req = GetObjectRequest(bucket=OSS_BUCKET_NAME, key=file_path) # type: ignore
+            res = await oss_client.get_object(req)
+            data = json.loads((await res.body.read()).decode("utf-8")) # type: ignore
+            if not isinstance(data, dict):
+                logger.warning("oss json object %s is not a JSON object", file_path)
+                return None
+            return data
+        except (json.JSONDecodeError, UnicodeDecodeError) as e:
+            logger.warning("oss json object %s is not valid utf-8 json: %s", file_path, e)
             return None
-
-        # 生成预签名的URL
-        pre_result = _presign_client().presign(
-            GetObjectRequest(
-                bucket=bucket_name,  # 指定存储空间名称
-                key=file_path,        # 指定对象键名
-                response_content_disposition="attachment",# 设置为强制下载
-            ),
-            expires=timedelta(seconds=expires),
-        )
-        # 配置 CDN 域名（正式服）时仅替换域名：V1 签名不含 Host，不影响 Signature；
-        # 未配置（测试服）则原样返回 OSS 域名。OSS_CDN_DOMAIN 需带协议（如 https://cdn.neonexus.top）
-        if OSS_CDN_DOMAIN:
-            return f"{OSS_CDN_DOMAIN.rstrip('/')}/{pre_result.url.split('/', 3)[3]}"
-        return pre_result.url
-    except Exception as e: # pylint:disable = broad-exception-caught
-        logger.error(f"failed to sign oss file: {e}")
-        return None
+        except Exception as e: # pylint:disable = broad-exception-caught
+            if _is_oss_not_found(e):
+                logger.warning("oss json object %s not found: %s", file_path, e)
+                return None
+            raise
 
 
 async def _assume_role(policy: dict, role_session_name: str,

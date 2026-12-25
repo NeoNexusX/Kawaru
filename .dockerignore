@@ -27,6 +27,9 @@ env
 data
 kawaru_logs
 test_temp
+# Local datasets and independent checkout
+dbexample
+kawaru-refdb
 
 # 本地凭证 / 配置（绝不能进镜像）
 .env
@@ -41,3 +44,4 @@ test_temp
 # 文档与 CI 自身
 docs
 .github
+docker/nginx
